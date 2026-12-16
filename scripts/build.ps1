@@ -1,0 +1,62 @@
+﻿# NoExcuse-SR: Portable build script (MinGW-w64 g++ + DXC)
+# Builds transpiler, lock-free proxy DLL, and single-DLL packer.
+# Pass -OfficialDll <path> to also run the local 192-shader transpiler on your own AMD FSR 4.1.2 DLL.
+param(
+    [string]$OfficialDll = "",
+    [string]$DxcPath = "",
+    [switch]$PackSingleDll
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+Set-Location $root
+
+$outDir = Join-Path $root "build"
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+function CheckExit($step) {
+    if ($LASTEXITCODE -ne 0) { throw "$step failed with exit code $LASTEXITCODE" }
+}
+
+Write-Host "=== [1/3] Building fsr412_transpiler.exe ==="
+g++ -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ `
+    -Ithird_party\ffx_sdk -Isrc `
+    src\fsr412_transpiler.cpp `
+    -ld3d12 -ldxgi -o build\fsr412_transpiler.exe
+CheckExit "Build transpiler"
+
+Write-Host "=== [2/3] Building proxy amd_fidelityfx_upscaler_dx12.dll ==="
+g++ -std=c++17 -O2 -s -shared -static -static-libgcc -static-libstdc++ `
+    -Ithird_party\ffx_sdk -Isrc `
+    src\proxy_dll.cpp src\proxy_dll.def `
+    -ld3d12 -o build\amd_fidelityfx_upscaler_dx12.dll
+CheckExit "Build proxy DLL"
+
+Write-Host "=== [3/3] Building pack_single_dll.exe ==="
+g++ -std=c++17 -O2 -s -municode -static -static-libgcc -static-libstdc++ `
+    src\pack_single_dll.cpp `
+    -o build\pack_single_dll.exe
+CheckExit "Build packer"
+
+if ($OfficialDll -ne "") {
+    if (!(Test-Path $OfficialDll)) { throw "Official DLL not found: $OfficialDll" }
+    Write-Host "`n=== Running local 192-shader NoExcuse-SR transpiler ==="
+    $argsList = @($OfficialDll, "$outDir\fsr412_rdna3_opt.bin", "--shaders", "$root\shaders")
+    if ($DxcPath -ne "") { $argsList += @("--dxc", $DxcPath) }
+    & "$outDir\fsr412_transpiler.exe" @argsList
+    CheckExit "Run transpiler"
+
+    if ($PackSingleDll) {
+        New-Item -ItemType Directory -Force -Path "$root\personal_dll" | Out-Null
+        & "$outDir\pack_single_dll.exe" `
+            "$outDir\amd_fidelityfx_upscaler_dx12.dll" `
+            "$OfficialDll" `
+            "$outDir\fsr412_rdna3_opt.bin" `
+            "$root\personal_dll\amd_fidelityfx_upscaler_dx12.dll"
+        CheckExit "Pack single DLL"
+        Write-Host "`nREADY: personal_dll\amd_fidelityfx_upscaler_dx12.dll (personal local use only — do NOT redistribute!)"
+    }
+} else {
+    Write-Host "`nBuild complete! To generate your local shader cache, run:"
+    Write-Host "  .\build\fsr412_transpiler.exe <path\to\amd_fidelityfx_upscaler_dx12.dll> build\fsr412_rdna3_opt.bin --shaders shaders"
+}

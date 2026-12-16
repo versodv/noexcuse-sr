@@ -1,0 +1,20 @@
+# Compiled binaries, shader caches, and proprietary AMD DLLs (NEVER commit!)
+*.dll
+*.exe
+*.bin
+*.cso
+*.dxil
+*.ll
+*.o
+*.obj
+*.pdb
+*.log
+*.bak
+*.old
+*.lnk
+
+# Build and output directories
+build/
+dist/
+personal_dll/
+.vs/

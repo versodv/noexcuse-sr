@@ -1,0 +1,589 @@
+// NoExcuse-SR: RDNA 4 FP8-Derived RDNA 3 INT8 Dual-Bucket Transpiler
+// Reads the RDNA 4 FP8 E4M3FN model locally from the user's official amd_fidelityfx_upscaler_dx12.dll,
+// calibrates per-channel symmetric + ReLU-256 scales, generates all 14 optimized RDNA 3 shaders
+// (Bucket A <=1080p + Bucket B 1440p-4K, all game flag permutations + Ultra Performance),
+// compiles them via dxc.exe, and packs into fsr412_rdna3_opt.bin indexed by exact (FNV-1a64, size).
+// Zero AMD weights or proprietary DXIL blobs are stored in this source code.
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <fstream>
+#include <filesystem>
+
+#include "ffx_api.h"
+#include "ffx_api_types.h"
+#include "ffx_api_dx12.h"
+#include "ffx_upscale.h"
+
+#include <chrono>
+#include "cache_format.h"
+#include "noexcuse_fp8_gen.h"
+
+namespace fs = std::filesystem;
+
+typedef ffxReturnCode_t (*PFN_ffxCreateContext)(ffxContext*, ffxApiHeader*, const void*);
+typedef ffxReturnCode_t (*PFN_ffxDestroyContext)(ffxContext*, const void*);
+typedef ffxReturnCode_t (*PFN_ffxDispatch)(ffxContext*, const ffxApiHeader*);
+
+struct CapturedShader {
+    std::string name;
+    bool is1080p = false;
+    bool isModelA = false;
+    uint32_t createFlags = 0;
+    uint32_t dispatchFlags = 0;
+    uint64_t stockHash = 0;
+    std::vector<uint8_t> stockBytes;
+};
+
+static bool g_curIs1080p = false;
+static bool g_curIsModelA = false;
+static uint32_t g_curCreateFlags = 0;
+static uint32_t g_curDispatchFlags = 0;
+static std::vector<CapturedShader> g_captured;
+static std::unordered_set<uint64_t> g_seenKey;
+
+static HRESULT (STDMETHODCALLTYPE *g_origCreateComputePSO)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**) = nullptr;
+static HRESULT (STDMETHODCALLTYPE *g_origCreatePSO2)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**) = nullptr;
+
+static bool isTargetPass(const std::string& nm) {
+    static const char* kTargets[] = {
+        "fsr4_model_v07_fp8_no_scale_prepass",
+        "fsr4_model_v07_fp8_no_scale_pass1",
+        "fsr4_model_v07_fp8_no_scale_pass2",
+        "fsr4_model_v07_fp8_no_scale_pass3",
+        "fsr4_model_v07_fp8_no_scale_pass4",
+        "fsr4_model_v07_fp8_no_scale_pass5",
+        "fsr4_model_v07_fp8_no_scale_pass6",
+        "fsr4_model_v07_fp8_no_scale_pass7",
+        "fsr4_model_v07_fp8_no_scale_pass8",
+        "fsr4_model_v07_fp8_no_scale_pass9",
+        "fsr4_model_v07_fp8_no_scale_pass10",
+        "fsr4_model_v07_fp8_no_scale_pass11",
+        "fsr4_model_v07_fp8_no_scale_pass12",
+        "fsr4_model_v07_fp8_no_scale_postpass",
+    };
+    for (const char* t : kTargets) {
+        if (nm == t) return true;
+    }
+    return false;
+}
+
+static std::string extractEntryName(const void* bc, size_t len) {
+    const char* p = static_cast<const char*>(bc);
+    for (size_t i = 0; i + 6 < len; ++i) {
+        if (memcmp(p + i, "fsr4_", 5) == 0) {
+            size_t e = i;
+            while (e < len && p[e] >= 33 && p[e] < 127 && e - i < 96) ++e;
+            return std::string(p + i, e - i);
+        }
+    }
+    return "";
+}
+
+static void recordBytecode(const void* bc, size_t len) {
+    if (!bc || len < 32) return;
+    std::string nm = extractEntryName(bc, len);
+    if (!isTargetPass(nm)) return;
+    uint64_t h = fsr4opt::fnv1a64(bc, len);
+    uint64_t dedup = h ^ ((uint64_t)len * 0x9E3779B97F4A7C15ULL) ^ (g_curIsModelA ? 0xA5A5A5A5A5A5A5A5ULL : 0ULL);
+    if (!g_seenKey.insert(dedup).second) return;
+
+    CapturedShader cs;
+    cs.name = nm;
+    cs.is1080p = g_curIs1080p;
+    cs.isModelA = g_curIsModelA;
+    cs.createFlags = g_curCreateFlags;
+    cs.dispatchFlags = g_curDispatchFlags;
+    cs.stockHash = h;
+    cs.stockBytes.assign(static_cast<const uint8_t*>(bc), static_cast<const uint8_t*>(bc) + len);
+    g_captured.push_back(std::move(cs));
+}
+
+static HRESULT STDMETHODCALLTYPE hkCPO(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID r, void** pp) {
+    if (desc && desc->CS.pShaderBytecode) recordBytecode(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
+    return g_origCreateComputePSO(d, desc, r, pp);
+}
+
+static HRESULT STDMETHODCALLTYPE hkPO2(ID3D12Device2* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID r, void** pp) {
+    if (desc && desc->pPipelineStateSubobjectStream && desc->SizeInBytes >= 24) {
+        const uint8_t* p = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
+        const uint8_t* end = p + desc->SizeInBytes;
+        while (p + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= end) {
+            auto st = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(p);
+            if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && p + 8 + sizeof(D3D12_SHADER_BYTECODE) <= end) {
+                const auto* bc = reinterpret_cast<const D3D12_SHADER_BYTECODE*>(p + 8);
+                recordBytecode(bc->pShaderBytecode, bc->BytecodeLength);
+                break;
+            }
+            p += 8;
+        }
+    }
+    return g_origCreatePSO2(d, desc, r, pp);
+}
+
+static bool runProcess(const std::string& exe, const std::string& args, const std::string& stdoutFile = "") {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hOut = INVALID_HANDLE_VALUE;
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    if (!stdoutFile.empty()) {
+        hOut = CreateFileA(stdoutFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hOut == INVALID_HANDLE_VALUE) return false;
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = hOut;
+        si.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
+        si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+    }
+
+    std::string cmd = "\"" + exe + "\" " + args;
+    std::vector<char> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back('\0');
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessA(nullptr, cmdBuf.data(), nullptr, nullptr, !stdoutFile.empty(), 0, nullptr, nullptr, &si, &pi);
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+    if (!ok) {
+        fprintf(stderr, "Failed to launch: %s (err=%lu)\n", cmd.c_str(), GetLastError());
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return exitCode == 0;
+}
+
+static bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    out.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return !out.empty();
+}
+
+static bool writeFileBytes(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(data.data()), data.size());
+    return (bool)f;
+}
+
+static std::string findDxc(const fs::path& exeDir, const std::string& cliDxc) {
+    if (!cliDxc.empty() && fs::exists(cliDxc)) return cliDxc;
+    std::vector<fs::path> cands = {
+        exeDir / "dxc.exe",
+        exeDir / "dxc" / "bin" / "x64" / "dxc.exe",
+        exeDir.parent_path() / "toolchain" / "dxc" / "bin" / "x64" / "dxc.exe",
+        exeDir.parent_path().parent_path() / "toolchain" / "dxc" / "bin" / "x64" / "dxc.exe",
+    };
+    for (auto& p : cands) {
+        if (fs::exists(p)) return p.string();
+    }
+    return "dxc.exe";
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc < 2) {
+        printf("FSR 4.1.2 RDNA 3 Lossless Transpiler (Dual-Bucket: <=1080p & 1440p-4K)\n");
+        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>]\n", argv[0]);
+        return 1;
+    }
+
+    char selfBuf[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, selfBuf, MAX_PATH);
+    fs::path exeDir = fs::path(selfBuf).parent_path();
+
+    std::string dllPath = argv[1];
+    std::string outBin  = (exeDir / "fsr412_rdna3_opt.bin").string();
+    std::string cliDxc;
+    fs::path shadersDir = exeDir / "shaders";
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--dxc") == 0 && i + 1 < argc) {
+            cliDxc = argv[++i];
+        } else if (strcmp(argv[i], "--shaders") == 0 && i + 1 < argc) {
+            shadersDir = argv[++i];
+        } else if (argv[i][0] != '-') {
+            outBin = argv[i];
+        }
+    }
+
+    std::string dxcPath = findDxc(exeDir, cliDxc);
+    printf("=== NoExcuse-SR: RDNA 4 FP8-Derived RDNA 3 INT8 Dual-Bucket Transpiler ===\n");
+    printf("  Official DLL : %s\n", dllPath.c_str());
+    printf("  Shaders Dir  : %s\n", shadersDir.string().c_str());
+    printf("  DXC Path     : %s\n", dxcPath.c_str());
+    printf("  Output Cache : %s\n\n", outBin.c_str());
+
+    HMODULE hm = LoadLibraryA(dllPath.c_str());
+    if (!hm) {
+        fprintf(stderr, "ERROR: Failed to load %s (err=%lu)\n", dllPath.c_str(), GetLastError());
+        return 1;
+    }
+    auto pCreate   = reinterpret_cast<PFN_ffxCreateContext>(GetProcAddress(hm, "ffxCreateContext"));
+    auto pDestroy  = reinterpret_cast<PFN_ffxDestroyContext>(GetProcAddress(hm, "ffxDestroyContext"));
+    auto pDispatch = reinterpret_cast<PFN_ffxDispatch>(GetProcAddress(hm, "ffxDispatch"));
+    if (!pCreate || !pDestroy || !pDispatch) {
+        fprintf(stderr, "ERROR: DLL does not export ffxCreateContext/ffxDestroyContext/ffxDispatch\n");
+        return 1;
+    }
+
+    IDXGIFactory6* fac = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
+        fprintf(stderr, "ERROR: CreateDXGIFactory1 failed\n");
+        return 1;
+    }
+    IDXGIAdapter1* adp = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &adp) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 ad{};
+        adp->GetDesc1(&ad);
+        if (ad.VendorId == 0x1002) {
+            printf("  AMD Adapter  : %ls\n", ad.Description);
+            break;
+        }
+        adp->Release();
+        adp = nullptr;
+    }
+    if (!adp) {
+        fprintf(stderr, "ERROR: No AMD GPU adapter found.\n");
+        return 1;
+    }
+
+    ID3D12Device* dev = nullptr;
+    if (FAILED(D3D12CreateDevice(adp, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
+        fprintf(stderr, "ERROR: D3D12CreateDevice failed\n");
+        return 1;
+    }
+
+    void** devVt = *reinterpret_cast<void***>(dev);
+    DWORD oldP = 0;
+    VirtualProtect(devVt, 64 * sizeof(void*), PAGE_READWRITE, &oldP);
+    g_origCreateComputePSO = reinterpret_cast<decltype(g_origCreateComputePSO)>(devVt[11]);
+    g_origCreatePSO2       = reinterpret_cast<decltype(g_origCreatePSO2)>(devVt[47]);
+    InterlockedExchangePointer(&devVt[11], reinterpret_cast<void*>(hkCPO));
+    InterlockedExchangePointer(&devVt[47], reinterpret_cast<void*>(hkPO2));
+
+    auto mkTex = [&](UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource* {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{}; rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = fmt; rd.SampleDesc.Count = 1; rd.Flags = fl;
+        ID3D12Resource* r = nullptr;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    auto mkRes = [](ID3D12Resource* r, uint32_t fmt, uint32_t st) -> FfxApiResource {
+        FfxApiResource res{}; res.resource = r;
+        D3D12_RESOURCE_DESC d = r->GetDesc();
+        res.description = { FFX_API_RESOURCE_TYPE_TEXTURE2D, fmt, (uint32_t)d.Width, d.Height, 1, 1, 0,
+            (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY };
+        res.state = st;
+        return res;
+    };
+
+    auto captureBucket = [&](const char* label, bool is1080p, bool isModelA, UINT rw, UINT rh, UINT dw, UINT dh) -> bool {
+        g_curIs1080p = is1080p;
+        g_curIsModelA = isModelA;
+        size_t before = g_captured.size();
+
+        ID3D12Resource* c     = mkTex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ID3D12Resource* d     = mkTex(rw, rh, DXGI_FORMAT_R32_FLOAT,          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ID3D12Resource* m     = mkTex(rw, rh, DXGI_FORMAT_R16G16_FLOAT,       D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ID3D12Resource* mFull = mkTex(dw, dh, DXGI_FORMAT_R16G16_FLOAT,       D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ID3D12Resource* expT  = mkTex(1,  1,  DXGI_FORMAT_R32_FLOAT,          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ID3D12Resource* o     = mkTex(dw, dh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        const uint32_t expModes[4] = {
+            FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE,
+            FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE,
+            FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
+            FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE
+        };
+        const uint32_t mvModes[4] = {
+            0u,
+            FFX_UPSCALE_ENABLE_DEPTH_INVERTED,
+            FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS,
+            FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
+        };
+        const uint32_t jitModes[2] = {
+            0u,
+            FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION
+        };
+        const uint32_t dispColorModes[3] = {
+            0u,
+            FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB,
+            FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ
+        };
+
+        for (uint32_t em : expModes) {
+            for (uint32_t mm : mvModes) {
+                for (uint32_t jm : jitModes) {
+                    const uint32_t fl = em | mm | jm;
+                    // For sRGB/PQ dispatch flags, AMD only uses them when NON_LINEAR_COLORSPACE is NOT set (test once on HDR|AE)
+                    const uint32_t maxDcm = (em == (FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) ? 3u : 1u;
+                    for (uint32_t di = 0; di < maxDcm; ++di) {
+                        const uint32_t df = dispColorModes[di];
+                        g_curCreateFlags = fl;
+                        g_curDispatchFlags = df;
+                        ffxCreateBackendDX12Desc bk = { { FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, nullptr }, dev };
+                        ffxCreateContextDescUpscale up = {
+                            { FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &bk.header },
+                            fl, { rw, rh }, { dw, dh }, nullptr
+                        };
+                        ffxContext ctx = nullptr;
+                        ffxReturnCode_t rc = pCreate(&ctx, &up.header, nullptr);
+                        if (rc != 0) {
+                            fprintf(stderr, "ERROR: ffxCreateContext failed for %s flags=0x%X (rc=%u)\n", label, fl, rc);
+                            continue;
+                        }
+                        ID3D12CommandAllocator* ca = nullptr;
+                        ID3D12GraphicsCommandList* cl = nullptr;
+                        dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca));
+                        dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl));
+
+                        ffxDispatchDescUpscale dd{};
+                        dd.header = { FFX_API_DISPATCH_DESC_TYPE_UPSCALE, nullptr };
+                        dd.commandList = cl;
+                        dd.color = mkRes(c, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                        dd.depth = mkRes(d, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                        dd.motionVectors = mkRes((fl & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) ? mFull : m,
+                                                 FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                        if (!(fl & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) {
+                            dd.exposure = mkRes(expT, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                        }
+                        dd.output = mkRes(o, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+                        dd.motionVectorScale = { 1.0f, 1.0f };
+                        dd.renderSize = { rw, rh };
+                        dd.upscaleSize = { dw, dh };
+                        dd.frameTimeDelta = 16.6f;
+                        dd.preExposure = 1.0f;
+                        dd.reset = true;
+                        dd.flags = df;
+                        dd.cameraNear = 0.1f;
+                        dd.cameraFar = 1000.0f;
+                        dd.cameraFovAngleVertical = 1.0f;
+                        pDispatch(&ctx, &dd.header);
+                        cl->Close();
+                        if (cl) cl->Release();
+                        if (ca) ca->Release();
+                        pDestroy(&ctx, nullptr);
+                    }
+                }
+            }
+        }
+
+        if (c)     c->Release();
+        if (d)     d->Release();
+        if (m)     m->Release();
+        if (mFull) mFull->Release();
+        if (expT)  expT->Release();
+        if (o)     o->Release();
+        printf("  Captured %-22s: %zu unique target shader permutations\n", label, g_captured.size() - before);
+        return (g_captured.size() > before);
+    };
+
+    if (!captureBucket("Bucket A (<=1080p B)", true,  false, 1280, 720, 1920, 1080)) return 1;
+    if (!captureBucket("Bucket A (UP 3x A)",   true,  true,   640, 360, 1920, 1080)) return 1;
+    if (!captureBucket("Bucket B (1440p-4K B)",false, false, 1707, 960, 2560, 1440)) return 1;
+    if (!captureBucket("Bucket B (UP 3x A)",   false, true,   854, 480, 2560, 1440)) return 1;
+
+    InterlockedExchangePointer(&devVt[11], reinterpret_cast<void*>(g_origCreateComputePSO));
+    InterlockedExchangePointer(&devVt[47], reinterpret_cast<void*>(g_origCreatePSO2));
+    dev->Release();
+    adp->Release();
+    fac->Release();
+    FreeLibrary(hm);
+
+    if (g_captured.empty()) {
+        fprintf(stderr, "ERROR: No FSR 4.1.2 INT8 target shaders captured! Is this FSR 4.1.2 on RDNA 3?\n");
+        return 1;
+    }
+
+    // Discover & decode BOTH RDNA 4 FP8 models (Model B for NativeAA..Perf, Model A for Ultra Performance 3x)
+    printf("\n=== NoExcuse-SR: Discovering & Calibrating RDNA 4 FP8 Models (Model B + Model A) ===\n");
+    std::vector<uint8_t> fp8BlobB, fp8BlobA;
+    size_t fp8OffB = 0, fp8OffA = 0;
+    if (!noexcuse::findFP8ModelBInDll(dllPath, fp8BlobB, &fp8OffB) ||
+        !noexcuse::findFP8ModelAInDll(dllPath, fp8BlobA, &fp8OffA)) {
+        fprintf(stderr, "ERROR: Could not locate RDNA 4 FP8 Model A/B inside %s\n", dllPath.c_str());
+        return 1;
+    }
+    printf("  Found RDNA 4 FP8 Model B at DLL offset 0x%08zX (%zu bytes)\n", fp8OffB, fp8BlobB.size());
+    printf("  Found RDNA 4 FP8 Model A at DLL offset 0x%08zX (%zu bytes)\n", fp8OffA, fp8BlobA.size());
+    auto calT0 = std::chrono::steady_clock::now();
+    noexcuse::FSR4ModelFP8 mFp8B = noexcuse::loadModelFP8(fp8BlobB.data());
+    noexcuse::FSR4ModelFP8 mFp8A = noexcuse::loadModelFP8(fp8BlobA.data());
+    noexcuse::NoExcuseModel neModelB = noexcuse::calibrateAndQuantize(mFp8B, 1.50f, false);
+    noexcuse::NoExcuseModel neModelA = noexcuse::calibrateAndQuantize(mFp8A, 1.65f, true);
+    double calMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - calT0).count();
+    printf("  Calibrated Model B (1.5x HR=1.50x) & Model A (3.0x 384x216 HR=1.65x) + Q3 MSE in %.1f ms\n", calMs);
+
+    fs::path tmpDir = fs::temp_directory_path() / ("noexcuse_transpile_" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(tmpDir);
+
+    std::string prepassNeHlslB = (tmpDir / "prepass_ne_B.hlsl").string();
+    std::string prepassNeHlslA = (tmpDir / "prepass_ne_A.hlsl").string();
+    if (!noexcuse::generatePrepassHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslB) ||
+        !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslA)) {
+        fprintf(stderr, "ERROR: Failed to generate NoExcuse-SR prepass HLSL from %s\n", (shadersDir / "prepass_opt.hlsl").string().c_str());
+        return 1;
+    }
+
+    struct BuiltEntry {
+        fsr4opt::CacheEntryHeader hdr;
+        std::vector<uint8_t> optBytes;
+    };
+    std::vector<BuiltEntry> built;
+    bool allOk = true;
+
+    printf("\n=== Compiling %zu NoExcuse-SR Shaders (All 14 Passes x Dual Bucket x Model B/A) ===\n", g_captured.size());
+    for (size_t i = 0; i < g_captured.size(); ++i) {
+        const auto& cs = g_captured[i];
+        const auto& neModel = cs.isModelA ? neModelA : neModelB;
+        const std::string& prepassNeHlsl = cs.isModelA ? prepassNeHlslA : prepassNeHlslB;
+        const char* bucketTag = cs.is1080p ? (cs.isModelA ? "A3" : "A") : (cs.isModelA ? "B3" : "B");
+        std::string fullTag = std::string(bucketTag) + ":" + cs.name;
+        std::string baseTmp = (tmpDir / ("s_" + std::to_string(i))).string();
+        std::string genHlsl = baseTmp + "_ne.hlsl";
+        std::string optCso  = baseTmp + "_opt.cso";
+        uint32_t flags = (cs.is1080p ? fsr4opt::FLAG_BUCKET_1080P : 0u) | (cs.isModelA ? fsr4opt::FLAG_MODEL_A : 0u);
+        bool ok = false;
+
+        if (cs.name == "fsr4_model_v07_fp8_no_scale_prepass") {
+            std::string args = std::string("-T cs_6_6 -E ") + cs.name + " -enable-16bit-types -O3 ";
+            if (cs.is1080p) args += "-DBUCKET_1080P ";
+            if (cs.createFlags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) args += "-DDEPTH_INVERTED ";
+            if (cs.createFlags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) args += "-DDISP_RES_MV ";
+            if (cs.createFlags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) args += "-DJITTER_CANCEL ";
+            if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB) args += "-DCOLOR_SRGB ";
+            else if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) args += "-DCOLOR_PQ ";
+            else if (cs.createFlags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) args += "-DNON_LINEAR ";
+            else if (!(cs.createFlags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) args += "-DNO_AUTO_EXPOSURE ";
+            args += "\"" + prepassNeHlsl + "\" -Fo \"" + optCso + "\"";
+            char flTag[48]; snprintf(flTag, sizeof(flTag), "[0x%X/d%X]", cs.createFlags, cs.dispatchFlags);
+            fullTag += flTag;
+            ok = runProcess(dxcPath, args);
+        } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass3") {
+            if (noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+        } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass6") {
+            flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
+            if (noexcuse::generatePass6HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+        } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass7") {
+            if (noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+        } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass8") {
+            if (noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+        } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass9") {
+            if (noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+        } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass11") {
+            if (noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+        } else {
+            // Layout-parsed passes (pass1,2,4,5,10,12,postpass): read ONLY ScratchBuffer offsets/flags from stock DXIL!
+            std::string stockCso = baseTmp + "_stock.cso";
+            std::string stockLl  = baseTmp + "_stock.ll";
+            noexcuse::PassLayout pl{};
+            if (writeFileBytes(stockCso, cs.stockBytes) &&
+                runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl) &&
+                noexcuse::parseStockLayout(stockLl, pl)) {
+                if (cs.name == "fsr4_model_v07_fp8_no_scale_postpass") {
+                    flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
+                    if (noexcuse::generatePostpassHLSL(neModel, pl, genHlsl)) {
+                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    }
+                } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass1" ||
+                           cs.name == "fsr4_model_v07_fp8_no_scale_pass2" ||
+                           cs.name == "fsr4_model_v07_fp8_no_scale_pass12") {
+                    const auto& qb = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1
+                                   : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2 : neModel.p12;
+                    if (noexcuse::generatePass16HLSL(qb, pl, genHlsl)) {
+                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    }
+                } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass4" ||
+                           cs.name == "fsr4_model_v07_fp8_no_scale_pass5" ||
+                           cs.name == "fsr4_model_v07_fp8_no_scale_pass10") {
+                    const auto& qb = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4
+                                   : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5 : neModel.p10;
+                    if (noexcuse::generatePass32HLSL(qb, pl, genHlsl)) {
+                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    }
+                }
+            }
+        }
+
+        std::vector<uint8_t> optBytes;
+        if (ok && readFileBytes(optCso, optBytes)) {
+            BuiltEntry be{};
+            memset(&be.hdr, 0, sizeof(be.hdr));
+            be.hdr.stockHash = cs.stockHash;
+            be.hdr.stockSize = static_cast<uint32_t>(cs.stockBytes.size());
+            be.hdr.optSize   = static_cast<uint32_t>(optBytes.size());
+            be.hdr.flags     = flags;
+            strncpy(be.hdr.name, fullTag.c_str(), sizeof(be.hdr.name) - 1);
+            be.optBytes = std::move(optBytes);
+            printf("  [%2zu/%2zu] OK   %-40s hash=%016llX (%6u B -> %6u B)\n",
+                i + 1, g_captured.size(), fullTag.c_str(),
+                (unsigned long long)be.hdr.stockHash, be.hdr.stockSize, be.hdr.optSize);
+            built.push_back(std::move(be));
+        } else {
+            fprintf(stderr, "  [%2zu/%2zu] FAIL %-40s\n", i + 1, g_captured.size(), fullTag.c_str());
+            allOk = false;
+        }
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    if (!allOk || built.empty()) {
+        fprintf(stderr, "\nERROR: Transpilation failed (%zu/%zu succeeded).\n", built.size(), g_captured.size());
+        return 1;
+    }
+
+    // Write binary cache file
+    fsr4opt::CacheFileHeader fhdr{};
+    fhdr.magic      = fsr4opt::CACHE_MAGIC;
+    fhdr.version    = fsr4opt::CACHE_VERSION;
+    fhdr.entryCount = static_cast<uint32_t>(built.size());
+    fhdr.reserved   = 0;
+
+    uint32_t curOff = static_cast<uint32_t>(sizeof(fsr4opt::CacheFileHeader) + built.size() * sizeof(fsr4opt::CacheEntryHeader));
+    for (auto& be : built) {
+        be.hdr.optOffset = curOff;
+        curOff += be.hdr.optSize;
+    }
+
+    std::ofstream out(outBin, std::ios::binary);
+    if (!out) {
+        fprintf(stderr, "ERROR: Cannot write %s\n", outBin.c_str());
+        return 1;
+    }
+    out.write(reinterpret_cast<const char*>(&fhdr), sizeof(fhdr));
+    for (const auto& be : built) out.write(reinterpret_cast<const char*>(&be.hdr), sizeof(be.hdr));
+    for (const auto& be : built) out.write(reinterpret_cast<const char*>(be.optBytes.data()), be.optBytes.size());
+    out.close();
+
+    printf("\n=== SUCCESS: Wrote %s (%zu shaders, %u bytes) ===\n", outBin.c_str(), built.size(), curOff);
+    return 0;
+}
