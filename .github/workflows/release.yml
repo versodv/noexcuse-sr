@@ -1,0 +1,124 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate MinGW-w64 (g++)
+        shell: pwsh
+        run: |
+          $mingwCandidates = @(
+            "C:\mingw64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\ProgramData\mingw64\mingw64\bin",
+            "C:\Strawberry\c\bin"
+          )
+          $mingwBin = ""
+          foreach ($dir in $mingwCandidates) {
+            if (Test-Path "$dir\g++.exe") {
+              $mingwBin = $dir
+              break
+            }
+          }
+          if (!$mingwBin) {
+            $g = Get-Command g++.exe -ErrorAction SilentlyContinue
+            if ($g) { $mingwBin = Split-Path $g.Source -Parent }
+          }
+          if (!$mingwBin) { throw "MinGW-w64 g++ not found on runner." }
+          Write-Host "Using MinGW-w64: $mingwBin"
+          "MINGW_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build zero-proprietary-blob proxy DLL & local transpiler
+        shell: pwsh
+        run: |
+          .\scripts\build.ps1 -MingwBin "$env:MINGW_BIN"
+
+      - name: Audit binary DLL imports (zero MinGW/pthread runtime dependencies)
+        shell: pwsh
+        run: |
+          $objdump = Join-Path $env:MINGW_BIN "objdump.exe"
+          $bins = @(
+            (Get-Item "dist\amd_fidelityfx_upscaler_dx12.dll"),
+            (Get-Item "dist\fsr412_transpiler.exe"),
+            (Get-Item "dist\pack_single_dll.exe")
+          )
+          foreach ($b in $bins) {
+            $deps = (& $objdump -p $b.FullName | Select-String "DLL Name:") -replace '^\s*DLL Name:\s*', '' | ForEach-Object { $_.Trim() }
+            Write-Host ("{0,-42} -> {1}" -f $b.Name, ($deps -join ", "))
+            foreach ($d in $deps) {
+              if ($d -match "(?i)winpthread|libstdc|libgcc|msys-|cygwin") {
+                throw "Forbidden MinGW runtime DLL dependency in $($b.Name): $d"
+              }
+            }
+          }
+
+      - name: Package release archive & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-build" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $stage = "dist\release_pkg"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path "$stage\shaders" -Force | Out-Null
+
+          Copy-Item "dist\amd_fidelityfx_upscaler_dx12.dll","dist\fsr412_transpiler.exe","dist\pack_single_dll.exe","dist\install_game.bat","dist\install_game.ps1","README.md","LICENSE" "$stage\" -Force
+          Copy-Item "dist\shaders\prepass_opt.hlsl" "$stage\shaders\" -Force
+
+          $zipName = "noexcuse-sr-$tag-release.zip"
+          $zipPath = "dist\$zipName"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          $dllHash = (Get-FileHash "dist\amd_fidelityfx_upscaler_dx12.dll" -Algorithm SHA256).Hash.ToLower()
+          Set-Content "dist\SHA256SUMS.txt" "$zipHash  $zipName`r`n$dllHash  amd_fidelityfx_upscaler_dx12.dll"
+
+          $isPre = ($tag -match '-(preview|alpha|beta|rc)')
+          "IS_PRERELEASE=$($isPre.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $notes = (Get-Content "docs\RELEASE_NOTES.md" -Raw).Replace('__TAG__', $tag).Replace('__ZIPNAME__', $zipName).Replace('__ZIPHASH__', $zipHash).Replace('__DLLHASH__', $dllHash)
+          Set-Content "dist\RELEASE_NOTES.md" $notes
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Submit release artifacts to VirusTotal (optional VT_API_KEY)
+        if: github.ref_type == 'tag'
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+            Write-Host "VT_API_KEY secret not set; skipping automatic VirusTotal upload."
+            exit 0
+          }
+          foreach ($f in @($env:ZIP_PATH, "dist\amd_fidelityfx_upscaler_dx12.dll")) {
+            Write-Host "Uploading $f to VirusTotal API v3..."
+            $resp = & curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" -H "x-apikey: $env:VT_API_KEY" -F "file=@$f"
+            Write-Host $resp
+          }
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          gh release delete "$env:RELEASE_TAG" --yes 2>$null
+          $ErrorActionPreference = "Stop"
+          if ($env:IS_PRERELEASE -eq "true") {
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — NoExcuse-SR Preview" --notes-file "dist\RELEASE_NOTES.md" --prerelease
+          } else {
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 FP8-Derived INT8 + HW WMMA Super Resolution for RDNA 3" --notes-file "dist\RELEASE_NOTES.md" --latest
+          }
