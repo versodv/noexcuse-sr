@@ -1,8 +1,10 @@
-# NoExcuse-SR (`v1.0.0`)
+# NoExcuse-SR (`v1.1.0`)
 
-**RDNA 4 FP8-Derived Per-Channel INT8 + Hardware WMMA Super Resolution for AMD RDNA 3 (`RX 7000` / `gfx11xx`)**
+**RDNA 4 FP8-Derived Per-Channel INT8 Super Resolution for AMD RDNA 2 (`RX 6000` / `gfx103x`) & RDNA 3 (`RX 7000` / `gfx11xx`)**
 
-NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy for AMD RDNA 3 GPUs. Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, NoExcuse-SR reads the **RDNA 4 Native FP8 (`E4M3FN`) models** (`Model B` + `Model A 3×`) directly from the user's own local official `amd_fidelityfx_upscaler_dx12.dll` (`4.1.2.4555`), recalibrates all 38 layers with per-channel symmetric scales + full 256-level ReLU-shifted INT8 + MSE-optimal weight scaling, and emits hybrid **RDNA 3 Hardware INT8 WMMA (`0x51000C28`) + Direct-Load 0-`alloca` Wave64 `dot4`** shaders across all **14/14 passes (192 shader permutations)**.
+NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy for AMD RDNA 2 & RDNA 3 GPUs. Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, NoExcuse-SR reads the **RDNA 4 Native FP8 (`E4M3FN`) models** (`Model B` + `Model A 3×`) directly from the user's own local official `amd_fidelityfx_upscaler_dx12.dll` (`4.1.2.4555`), recalibrates all 38 layers with per-channel symmetric scales + full 256-level ReLU-shifted INT8 + Q3 MSE-optimal weight scaling, and auto-selects the optimal backend for your GPU across all **14/14 passes (192 shader permutations)**:
+- **RDNA 3 (`RX 7000` / `780M` / `890M`):** Hybrid **Wave32 Hardware INT8 WMMA (`0x51000C28`)** on `pass6` & `postpass` + **Direct-Load 0-`alloca` Wave64 `dot4`** (`pass1–5, 7–12`) + **Wave64 + 4 KB LDS** `prepass`.
+- **RDNA 2 (`RX 6000` / `680M` / Steam Deck / Raphael iGPU):** **100% 0-WMMA, 0-`AmdExt`, 0-`alloca`** Wave64 Direct-Load `dot4` (`pass1–12`), **4 KB LDS `prepass`**, **9 KB Dual-Reuse LDS `postpass`** (caching both `18×18` feature tile and LR log-color tile), native `NumThreads=(8,4,1)` `pass11`, and **untouched D3D12 Root Signatures**!
 
 > **Zero Proprietary AMD Blobs:** This repository contains **zero** AMD binaries, weights, or DXIL blobs. Everything is compiled locally from the user's own official `amd_fidelityfx_upscaler_dx12.dll` using `dxc.exe`.
 
@@ -15,10 +17,12 @@ NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX D
   - **Full 256-Level ReLU-Shifted Hidden Activations (`[-128, +127]`)**: Doubles effective resolution (`+6 dB`) across all 11 ResBlock hidden layers at **0 extra runtime ALU** (zero-point offset folded into `W3` biases at compile time; ReLU clamp merged into `pack_clamp_s8`).
   - **Q3 Per-Channel MSE-Optimal Weight Scaling**: Minimizes per-channel L2 weight quantization error offline (`0.000 ms` GPU overhead).
   - **Dual-Model Support (192 Shaders)**: Full `Model B` (Native AA / Quality / Balanced / Performance + DRS) and `Model A` (`>= 2.985×` Ultra Performance) coverage across Bucket A (`<= 1080p`), Bucket B (`1440p–4K`), `SDR`, `HDR`, `sRGB`, `PQ/HDR10`, `NON_LINEAR`, `UE5` (`DEPTH_INV | DISP_RES_MV | DEPTH_INF | DRS | RCAS`).
-- **Faster than Stock RDNA 3 (`+8.6%` to `+25.4%` on RX 7800 XT):**
-  - **Hybrid RDNA 3 Architecture**: Hardware **Wave32 INT8 WMMA (`0x51000C28`)** on `pass6` (`-29%`) and `postpass` (`-22%`, 9 KB AoS LDS + folded `exp2` + full 9-tap anisotropic Gaussian); **Direct-Load 0-`alloca` Wave64 `dot4`** on `pass1–5, 7–12` (L0 vector cache ~100% hit rate); **Wave64 + 4 KB LDS** on `prepass` (`-31%`).
+- **Faster on Both RDNA 2 & RDNA 3 (Zero `alloca` Register Spills + LDS Tile Caching):**
+  - **RDNA 3 (`RX 7800 XT`, verified):** `+8.6%` to `+25.4%` faster (`1440p Q: 2.07 → 1.74 ms [+16.1%]`, `1440p NAA: 2.41 → 1.81 ms [+25.0%]`, `4K P: 4.48 → 3.35 ms [+25.4%]`).
+  - **RDNA 2 (`RX 6000` / `gfx103x`, auto-detected):** Eliminates all 30+ `alloca` scratch-memory spills in AMD's stock `FSR4_Int8_Navi2` shaders (`pass1,3,4,6,7,8,9,11`), adds 4 KB LDS to `prepass` and 9 KB dual-reuse LDS to `postpass` (stock Navi2 uses `0 LDS`), emits native `(8,4,1)` `pass11` (`0 diffBytes` GPU-verified), and requires zero WMMA / zero `AmdExt` / zero Root Signature modification. *(End-to-end 192-shader RDNA 2 path verified live on RX 7800 XT: identical `+1.06 dB` Quality / `+1.60 dB` Performance fidelity, `24/24` flags `0 missed`, `pass6 -41%`, `postpass -35%`; physical RX 6000 ms timings welcome via community feedback!)*
 - **Lock-Free Proxy & Atomic Safety (`src/proxy_dll.cpp`):**
   - **Lock-free hot path** on `ID3D12Device` hooks and `ffxDispatch` (`0.03 ms` CPU overhead, zero multi-threaded PSO contention).
+  - **Conditional Root Signature hook**: `AmdExt` UAV injection runs ONLY on RDNA 3 WMMA caches; on RDNA 2 caches, D3D12 Root Signatures pass through completely unmodified.
   - **Atomic `14/14` or clean `0/14` Stock rollback guard** ensures Stock and NoExcuse `ScratchBuffer` scales can never mix on unknown game flags or versions.
   - **100% Compatible with [NoExcuse-FG](https://github.com/versodv/noexcuse-fg)** in modular FidelityFX games (e.g., Cyberpunk 2077).
 
@@ -60,7 +64,7 @@ Measured live on RX 7800 XT (`verify_gpu_all7.exe` / `verify_perf_up_gpu.exe`) a
 ## Building Locally
 
 ### Prerequisites
-- Windows 10/11 + AMD RDNA 3 GPU (`RX 7000` / `gfx11xx`)
+- Windows 10/11 + AMD RDNA 2 (`RX 6000` / `680M` / `gfx103x`) or RDNA 3 (`RX 7000` / `780M` / `890M` / `gfx11xx`) GPU
 - MinGW-w64 `g++` (`C++17`, e.g., `w64devkit`) in `PATH`
 - DirectX Shader Compiler (`dxc.exe`, SM `6.6`+)
 - Your own local official AMD `amd_fidelityfx_upscaler_dx12.dll` (`4.1.2.4555`)
@@ -79,7 +83,7 @@ This produces:
 ### Game Installation (Two-File Proxy Mode)
 1. Rename the game's original `amd_fidelityfx_upscaler_dx12.dll` to `amd_fidelityfx_upscaler_dx12_orig.dll` (or place official `4.1.2.4555` as `amd_fidelityfx_upscaler_dx12_orig.dll`).
 2. Copy `build\amd_fidelityfx_upscaler_dx12.dll` and `build\fsr412_rdna3_opt.bin` next to it.
-3. Verify `%LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_rdna3_opt.log` reports `patched 14 optimized RDNA 3 shaders (0 missed)`.
+3. Verify `%LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_rdna3_opt.log` reports `patched 14 optimized shaders (arch=RDNA3|RDNA2, ..., 0 missed)`.
 
 *(Optional: Pass `-PackSingleDll` to `scripts\build.ps1` to pack a personal single-file drop-in DLL into `personal_dll\amd_fidelityfx_upscaler_dx12.dll` for your own machine only.)*
 

@@ -1,10 +1,10 @@
-// FSR 4.1.2 RDNA 3 Lossless Proxy DLL (amd_fidelityfx_upscaler_dx12.dll)
+// NoExcuse-SR: RDNA 2 & RDNA 3 Proxy DLL (amd_fidelityfx_upscaler_dx12.dll)
 // Drop-in wrapper around the official amd_fidelityfx_upscaler_dx12_orig.dll.
 // - Forwards all 5 official FFX API exports (ffxConfigure, ffxCreateContext, ffxDestroyContext, ffxDispatch, ffxQuery)
-// - Loads user-generated fsr412_rdna3_opt.bin next to this DLL (supports both <=1080p Bucket A and 1440p-4K Bucket B)
-// - Matches stock shaders strictly by exact (FNV-1a64 stockHash, stockSize) -> zero false positives across resolutions/versions
-// - Appends AMD Shader Intrinsics UAV (u0, space2147420894) to FSR root signatures ONLY inside ffxCreateContext
-// - Safe fallback to stock bytecode/root-signature on any mismatch or error
+// - Loads user-generated fsr412_rdna3_opt.bin next to this DLL (supports <=1080p Bucket A, 1440p-4K Bucket B, Model B + Model A 3x)
+// - Matches stock shaders strictly by exact (FNV-1a64 stockHash, stockSize, isModelA) -> zero false positives
+// - Appends AMD Shader Intrinsics UAV (u0, space2147420894) ONLY on RDNA 3 caches that require WMMA (untouched on RDNA 2!)
+// - Lock-free hot path + atomic all-or-nothing rollback to stock on any mismatch or error
 
 #include <windows.h>
 #include <d3d12.h>
@@ -77,6 +77,7 @@ static PFN_ffxQuery          g_origQuery          = nullptr;
 
 static std::mutex g_initMtx;
 static bool g_initialized = false;
+static bool g_needsAmdExt = false;
 static std::unordered_map<ShaderKey, CachedShader, ShaderKeyHash> g_shaderCache;
 
 static std::mutex g_hookMtx;
@@ -186,10 +187,12 @@ static bool parseCacheMemory(const uint8_t* data, size_t len, const char* source
 
     const auto* entries = reinterpret_cast<const fsr4opt::CacheEntryHeader*>(data + sizeof(fsr4opt::CacheFileHeader));
     size_t loaded = 0;
+    g_needsAmdExt = false;
     for (uint32_t i = 0; i < fh.entryCount; ++i) {
         const auto& e = entries[i];
         if (e.optSize == 0 || e.optSize > 16u * 1024u * 1024u) continue;
         if (static_cast<size_t>(e.optOffset) + static_cast<size_t>(e.optSize) > len) continue;
+        if (e.flags & fsr4opt::FLAG_NEEDS_AMD_EXT_UAV) g_needsAmdExt = true;
         CachedShader cs;
         cs.bytecode.assign(data + e.optOffset, data + e.optOffset + e.optSize);
         cs.flags = e.flags;
@@ -198,7 +201,8 @@ static bool parseCacheMemory(const uint8_t* data, size_t len, const char* source
         g_shaderCache[{ e.stockHash, e.stockSize, isModelA }] = std::move(cs);
         ++loaded;
     }
-    logMsg("[FSR4-OPT] Loaded %zu optimized RDNA 3 shaders from %s.\n", loaded, sourceLabel);
+    logMsg("[FSR4-OPT] Loaded %zu optimized shaders from %s (arch=%s).\n",
+        loaded, sourceLabel, g_needsAmdExt ? "RDNA3(WMMA+DP4A)" : "RDNA2(DP4A)");
     return loaded > 0;
 }
 
@@ -361,7 +365,7 @@ static HRESULT STDMETHODCALLTYPE hkCreateRootSig(
     ID3D12Device* d, UINT nodeMask, const void* blob, SIZE_T blobLen, REFIID riid, void** pp) {
     auto orig = getOrigRootSig(d);
     if (!orig) return E_FAIL;
-    if (t_inFfxCall == 0) return orig(d, nodeMask, blob, blobLen, riid, pp);
+    if (!g_needsAmdExt || t_inFfxCall == 0) return orig(d, nodeMask, blob, blobLen, riid, pp);
 
     if (t_inFfxCall > 0 && !t_forceStock && !g_shaderCache.empty() && blob && blobLen > 0) {
         ID3D12VersionedRootSignatureDeserializer* deser = nullptr;
@@ -671,8 +675,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
         g_fastCtx.store(*context, std::memory_order_release);
     }
     if (rc == 0 && patched > 0) {
-        logMsg("[FSR4-OPT] ffxCreateContext succeeded: patched %d optimized RDNA 3 shaders (model=%s, 0 missed).\n",
-            patched, t_useModelA ? "A-3x" : "B");
+        logMsg("[FSR4-OPT] ffxCreateContext succeeded: patched %d optimized shaders (arch=%s, model=%s, 0 missed).\n",
+            patched, g_needsAmdExt ? "RDNA3" : "RDNA2", t_useModelA ? "A-3x" : "B");
     }
     return rc;
 }
@@ -730,8 +734,8 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     t_forceStock = false;
     --t_inFfxCall;
     if (rc == 0 && (patched > 0 || missed > 0)) {
-        logMsg("[FSR4-OPT] ffxDispatch lazy-init: patched %d optimized RDNA 3 shaders (model=%s, %d missed).\n",
-            patched, useA ? "A-3x" : "B", missed);
+        logMsg("[FSR4-OPT] ffxDispatch lazy-init: patched %d optimized shaders (arch=%s, model=%s, %d missed).\n",
+            patched, g_needsAmdExt ? "RDNA3" : "RDNA2", useA ? "A-3x" : "B", missed);
     }
     return rc;
 }

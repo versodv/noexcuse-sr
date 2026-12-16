@@ -1,8 +1,8 @@
-// NoExcuse-SR: RDNA 4 FP8-Derived RDNA 3 INT8 Dual-Bucket Transpiler
-// Reads the RDNA 4 FP8 E4M3FN model locally from the user's official amd_fidelityfx_upscaler_dx12.dll,
-// calibrates per-channel symmetric + ReLU-256 scales, generates all 14 optimized RDNA 3 shaders
-// (Bucket A <=1080p + Bucket B 1440p-4K, all game flag permutations + Ultra Performance),
-// compiles them via dxc.exe, and packs into fsr412_rdna3_opt.bin indexed by exact (FNV-1a64, size).
+// NoExcuse-SR: RDNA 4 FP8-Derived RDNA 2 & RDNA 3 INT8 Dual-Bucket Transpiler
+// Reads the RDNA 4 FP8 E4M3FN models locally from the user's official amd_fidelityfx_upscaler_dx12.dll,
+// calibrates per-channel symmetric + ReLU-256 + Q3 MSE scales, auto-detects RDNA 2 vs RDNA 3,
+// generates all 14 optimized shaders (Bucket A <=1080p + Bucket B 1440p-4K, all flags + Ultra Performance),
+// compiles them via dxc.exe, and packs into fsr412_rdna3_opt.bin indexed by exact (FNV-1a64, size, modelA).
 // Zero AMD weights or proprietary DXIL blobs are stored in this source code.
 
 #include <windows.h>
@@ -193,11 +193,19 @@ static std::string findDxc(const fs::path& exeDir, const std::string& cliDxc) {
     return "dxc.exe";
 }
 
+static bool isRdna2DeviceId(UINT id) {
+    // Navi 21 (RX 6800/6900/6950), Navi 22 (RX 6700/6750), Navi 23 (RX 6600/6650), Navi 24 (RX 6400/6500)
+    if (id >= 0x73A0u && id <= 0x73FFu) return true;
+    // RDNA 2 iGPUs: Rembrandt (680M/660M), Raphael (Ryzen 7000 iGPU), Van Gogh (Steam Deck), Mendocino, Dragon Range
+    if (id == 0x164Du || id == 0x1681u || id == 0x163Fu || id == 0x1435u || id == 0x1506u || id == 0x164Eu) return true;
+    return false;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
-        printf("FSR 4.1.2 RDNA 3 Lossless Transpiler (Dual-Bucket: <=1080p & 1440p-4K)\n");
-        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>]\n", argv[0]);
+        printf("NoExcuse-SR: RDNA 4 FP8-Derived RDNA 2 & RDNA 3 Transpiler (Dual-Bucket: <=1080p & 1440p-4K)\n");
+        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>] [--rdna2]\n", argv[0]);
         return 1;
     }
 
@@ -209,19 +217,22 @@ int main(int argc, char** argv) {
     std::string outBin  = (exeDir / "fsr412_rdna3_opt.bin").string();
     std::string cliDxc;
     fs::path shadersDir = exeDir / "shaders";
+    bool forceRdna2 = false;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--dxc") == 0 && i + 1 < argc) {
             cliDxc = argv[++i];
         } else if (strcmp(argv[i], "--shaders") == 0 && i + 1 < argc) {
             shadersDir = argv[++i];
+        } else if (strcmp(argv[i], "--rdna2") == 0) {
+            forceRdna2 = true;
         } else if (argv[i][0] != '-') {
             outBin = argv[i];
         }
     }
 
     std::string dxcPath = findDxc(exeDir, cliDxc);
-    printf("=== NoExcuse-SR: RDNA 4 FP8-Derived RDNA 3 INT8 Dual-Bucket Transpiler ===\n");
+    printf("=== NoExcuse-SR: RDNA 4 FP8-Derived RDNA 2/3 INT8 Dual-Bucket Transpiler ===\n");
     printf("  Official DLL : %s\n", dllPath.c_str());
     printf("  Shaders Dir  : %s\n", shadersDir.string().c_str());
     printf("  DXC Path     : %s\n", dxcPath.c_str());
@@ -246,11 +257,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     IDXGIAdapter1* adp = nullptr;
+    UINT adapterDeviceId = 0;
     for (UINT i = 0; fac->EnumAdapters1(i, &adp) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_ADAPTER_DESC1 ad{};
         adp->GetDesc1(&ad);
         if (ad.VendorId == 0x1002) {
-            printf("  AMD Adapter  : %ls\n", ad.Description);
+            adapterDeviceId = ad.DeviceId;
+            printf("  AMD Adapter  : %ls (DeviceId=0x%04X)\n", ad.Description, adapterDeviceId);
             break;
         }
         adp->Release();
@@ -260,6 +273,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: No AMD GPU adapter found.\n");
         return 1;
     }
+    bool useRdna2 = forceRdna2 || isRdna2DeviceId(adapterDeviceId);
 
     ID3D12Device* dev = nullptr;
     if (FAILED(D3D12CreateDevice(adp, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
@@ -407,7 +421,7 @@ int main(int argc, char** argv) {
     FreeLibrary(hm);
 
     if (g_captured.empty()) {
-        fprintf(stderr, "ERROR: No FSR 4.1.2 INT8 target shaders captured! Is this FSR 4.1.2 on RDNA 3?\n");
+        fprintf(stderr, "ERROR: No FSR 4.1.2 INT8 target shaders captured! Is this FSR 4.1.2 on RDNA 2 or RDNA 3?\n");
         return 1;
     }
 
@@ -432,6 +446,28 @@ int main(int argc, char** argv) {
 
     fs::path tmpDir = fs::temp_directory_path() / ("noexcuse_transpile_" + std::to_string(GetCurrentProcessId()));
     fs::create_directories(tmpDir);
+
+    // Secondary foolproof RDNA 2 auto-detection from captured stock pass11 threadgroup topology (NumThreads=(8,4,1))
+    if (!useRdna2) {
+        for (const auto& cs : g_captured) {
+            if (cs.name == "fsr4_model_v07_fp8_no_scale_pass11") {
+                std::string probeCso = (tmpDir / "probe_p11.cso").string();
+                std::string probeLl  = (tmpDir / "probe_p11.ll").string();
+                noexcuse::PassLayout probePl{};
+                if (writeFileBytes(probeCso, cs.stockBytes) &&
+                    runProcess(dxcPath, "-dumpbin \"" + probeCso + "\"", probeLl) &&
+                    noexcuse::parseStockLayout(probeLl, probePl) &&
+                    probePl.is2d8x4) {
+                    useRdna2 = true;
+                    printf("  Auto-Detect  : Navi2 stock pass11 (8,4,1) detected -> enabling RDNA 2 backend!\n");
+                }
+                break;
+            }
+        }
+    }
+    printf("  Target Arch  : %s\n",
+        useRdna2 ? "RDNA 2 (0-WMMA, 0-AmdExt, 0-alloca Wave64 DP4A + LDS)"
+                 : "RDNA 3 (Hybrid HW INT8 WMMA + Wave64 Direct-Load DP4A + LDS)");
 
     std::string prepassNeHlslB = (tmpDir / "prepass_ne_B.hlsl").string();
     std::string prepassNeHlslA = (tmpDir / "prepass_ne_A.hlsl").string();
@@ -480,9 +516,15 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass6") {
-            flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
-            if (noexcuse::generatePass6HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (useRdna2) {
+                if (noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
+                    ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                }
+            } else {
+                flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
+                if (noexcuse::generatePass6HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
+                    ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                }
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass7") {
             if (noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl)) {
@@ -497,7 +539,14 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass11") {
-            if (noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl)) {
+            std::string stockCso = baseTmp + "_stock.cso";
+            std::string stockLl  = baseTmp + "_stock.ll";
+            noexcuse::PassLayout pl11{};
+            if (writeFileBytes(stockCso, cs.stockBytes) &&
+                runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl)) {
+                noexcuse::parseStockLayout(stockLl, pl11);
+            }
+            if (noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
         } else {
@@ -509,9 +558,15 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl) &&
                 noexcuse::parseStockLayout(stockLl, pl)) {
                 if (cs.name == "fsr4_model_v07_fp8_no_scale_postpass") {
-                    flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
-                    if (noexcuse::generatePostpassHLSL(neModel, pl, genHlsl)) {
-                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    if (useRdna2) {
+                        if (noexcuse::generatePostpassRDNA2HLSL(neModel, pl, genHlsl)) {
+                            ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                        }
+                    } else {
+                        flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
+                        if (noexcuse::generatePostpassHLSL(neModel, pl, genHlsl)) {
+                            ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                        }
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass1" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass2" ||

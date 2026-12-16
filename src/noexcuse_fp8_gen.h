@@ -846,6 +846,7 @@ struct PassLayout {
     uint32_t rowStride = 30752, sliceStride = 8342464;
     uint32_t maxX = 1919, maxY = 1079, cbIdx = 2;
     bool useInputExposure = false, isNonLinear = false;
+    bool is2d8x4 = false; // Navi2 (RDNA 2) pass11 uses NumThreads=(8,4,1)
     int colorSpace = 0; // 0=linear log, 1=non-linear passthrough, 2=sRGB, 3=PQ
 };
 
@@ -857,6 +858,7 @@ static inline bool parseStockLayout(const std::string& llPath, PassLayout& pl) {
     while (std::getline(in, line)) lines.push_back(line);
 
     bool hasInputExp = false, hasAutoExp = false, has150 = false, hasSrgb = false, hasPq = false;
+    bool foundMaxX = false, foundMaxY = false;
     for (auto& l : lines) {
         if (pl.entryName.empty()) {
             auto pos = l.find("EntryFunctionName: ");
@@ -866,6 +868,7 @@ static inline bool parseStockLayout(const std::string& llPath, PassLayout& pl) {
                     pl.entryName.pop_back();
             }
         }
+        if (l.find("NumThreads=(8,4,1)") != std::string::npos) pl.is2d8x4 = true;
         if (l.find("r_input_exposure") != std::string::npos) hasInputExp = true;
         if (l.find("r_auto_exposure_texture") != std::string::npos) hasAutoExp = true;
         if (l.find("1.500000e+02") != std::string::npos) has150 = true;
@@ -875,8 +878,20 @@ static inline bool parseStockLayout(const std::string& llPath, PassLayout& pl) {
             size_t p = l.rfind(", i32 ");
             if (p != std::string::npos) pl.cbIdx = (uint32_t)strtoul(l.c_str() + p + 6, nullptr, 10);
         }
-        size_t px = l.find("icmp ugt i32 %5, "); if (px != std::string::npos) pl.maxX = (uint32_t)strtoul(l.c_str() + px + 17, nullptr, 10);
-        size_t py = l.find("icmp ugt i32 %6, "); if (py != std::string::npos) pl.maxY = (uint32_t)strtoul(l.c_str() + py + 17, nullptr, 10);
+        // Works for both Navi3 (%5/%6) and Navi2 (%3/%4 or %4/%5) spatial bounds checks!
+        if (!foundMaxY) {
+            size_t pu = l.find("icmp ugt i32 %");
+            if (pu != std::string::npos) {
+                size_t cm = l.find(", ", pu);
+                if (cm != std::string::npos) {
+                    uint32_t v = (uint32_t)strtoul(l.c_str() + cm + 2, nullptr, 10);
+                    if (v >= 63u && v <= 4096u) {
+                        if (!foundMaxX) { pl.maxX = v; foundMaxX = true; }
+                        else            { pl.maxY = v; foundMaxY = true; }
+                    }
+                }
+            }
+        }
     }
     pl.useInputExposure = hasInputExp;
     if (hasPq)        { pl.colorSpace = 3; pl.isNonLinear = false; }
@@ -1396,6 +1411,82 @@ void fsr4_model_v07_fp8_no_scale_pass6(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 }
 
 // ============================================================================
+// 9B. PASS 6 RDNA 2 (2x2 Stride-2 Downsample 32->64, Wave64 Zero-Alloca DP4A, Zero WMMA)
+// ============================================================================
+static inline bool generatePass6RDNA2HLSL(const QuantConv& qc, bool is1080p, const std::string& outPath) {
+    uint32_t maxX = is1080p ? 239u : 479u, maxY = is1080p ? 134u : 269u;
+    uint32_t s32 = is1080p ? 7712u : 15392u, s64 = is1080p ? 3872u : 7712u;
+    uint32_t bIn0 = is1080p ? 8342464u : 33273664u, bIn1 = is1080p ? 10440128u : 41616128u;
+    uint32_t bOut = is1080p ? 12537792u : 49958592u, pl64 = is1080p ? 530464u : 2097664u;
+
+    std::vector<uint32_t> wFlat(512 * 4);
+    for (int oc = 0; oc < 64; ++oc)
+        for (int tp = 0; tp < 4; ++tp)
+            for (int ip = 0; ip < 2; ++ip)
+                pack16_s8(&qc.wq[(tp * 64 + oc) * 32 + ip * 16], &wFlat[(oc * 8 + tp * 2 + ip) * 4]);
+
+    std::ostringstream os;
+    os << "// NoExcuse-SR RDNA 2 Wave64 Zero-Alloca DP4A pass6 (32->64 2x2 downsample, bucket=" << (is1080p ? "A" : "B") << ")\n";
+    os << "RWByteAddressBuffer ScratchBuffer : register(u13);\n\n";
+    emitConstU4Array(os, "W_P6", wFlat);
+    emitConstF4Array(os, "K_P6", qc.k);
+    emitConstF4Array(os, "D_P6", qc.d);
+    os << R"HLSL(
+int Dot16(uint4 v, uint4 w, int acc) {
+    acc = dot4add_i8packed(v.x, w.x, acc);
+    acc = dot4add_i8packed(v.y, w.y, acc);
+    acc = dot4add_i8packed(v.z, w.z, acc);
+    acc = dot4add_i8packed(v.w, w.w, acc);
+    return acc;
+}
+uint PackF4(int4 a, float4 k, float4 d) {
+    return uint(pack_clamp_s8(int4(round(float4(a) * k + d))));
+}
+uint Conv128to4P6(uint4 t0, uint4 t1, uint4 t2, uint4 t3, uint4 t4, uint4 t5, uint4 t6, uint4 t7, uint wb, uint kb) {
+    int4 a;
+    a.x = Dot16(t7, W_P6[wb+7u],  Dot16(t6, W_P6[wb+6u],  Dot16(t5, W_P6[wb+5u],  Dot16(t4, W_P6[wb+4u],
+          Dot16(t3, W_P6[wb+3u],  Dot16(t2, W_P6[wb+2u],  Dot16(t1, W_P6[wb+1u],  Dot16(t0, W_P6[wb+0u],  0))))))));
+    a.y = Dot16(t7, W_P6[wb+15u], Dot16(t6, W_P6[wb+14u], Dot16(t5, W_P6[wb+13u], Dot16(t4, W_P6[wb+12u],
+          Dot16(t3, W_P6[wb+11u], Dot16(t2, W_P6[wb+10u], Dot16(t1, W_P6[wb+9u],  Dot16(t0, W_P6[wb+8u],  0))))))));
+    a.z = Dot16(t7, W_P6[wb+23u], Dot16(t6, W_P6[wb+22u], Dot16(t5, W_P6[wb+21u], Dot16(t4, W_P6[wb+20u],
+          Dot16(t3, W_P6[wb+19u], Dot16(t2, W_P6[wb+18u], Dot16(t1, W_P6[wb+17u], Dot16(t0, W_P6[wb+16u], 0))))))));
+    a.w = Dot16(t7, W_P6[wb+31u], Dot16(t6, W_P6[wb+30u], Dot16(t5, W_P6[wb+29u], Dot16(t4, W_P6[wb+28u],
+          Dot16(t3, W_P6[wb+27u], Dot16(t2, W_P6[wb+26u], Dot16(t1, W_P6[wb+25u], Dot16(t0, W_P6[wb+24u], 0))))))));
+    return PackF4(a, K_P6[kb], D_P6[kb]);
+}
+uint4 Conv128to16P6(uint4 t0, uint4 t1, uint4 t2, uint4 t3, uint4 t4, uint4 t5, uint4 t6, uint4 t7, uint wb, uint kb) {
+    return uint4(
+        Conv128to4P6(t0, t1, t2, t3, t4, t5, t6, t7, wb + 0u,  kb + 0u),
+        Conv128to4P6(t0, t1, t2, t3, t4, t5, t6, t7, wb + 32u, kb + 1u),
+        Conv128to4P6(t0, t1, t2, t3, t4, t5, t6, t7, wb + 64u, kb + 2u),
+        Conv128to4P6(t0, t1, t2, t3, t4, t5, t6, t7, wb + 96u, kb + 3u));
+}
+
+[WaveSize(64)]
+[numthreads(64, 1, 1)]
+void fsr4_model_v07_fp8_no_scale_pass6(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
+    const uint x = gid.x * 64u + gtid, y = gid.y;
+)HLSL";
+    os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
+    os << "    const uint r0 = (y * 2u + 1u) * " << s32 << "u + (x * 2u + 1u) * 16u, r1 = r0 + " << s32 << "u;\n";
+    os << "    const uint4 t0 = ScratchBuffer.Load4(" << bIn0 << "u + r0);\n";
+    os << "    const uint4 t1 = ScratchBuffer.Load4(" << bIn1 << "u + r0);\n";
+    os << "    const uint4 t2 = ScratchBuffer.Load4(" << bIn0 << "u + r0 + 16u);\n";
+    os << "    const uint4 t3 = ScratchBuffer.Load4(" << bIn1 << "u + r0 + 16u);\n";
+    os << "    const uint4 t4 = ScratchBuffer.Load4(" << bIn0 << "u + r1);\n";
+    os << "    const uint4 t5 = ScratchBuffer.Load4(" << bIn1 << "u + r1);\n";
+    os << "    const uint4 t6 = ScratchBuffer.Load4(" << bIn0 << "u + r1 + 16u);\n";
+    os << "    const uint4 t7 = ScratchBuffer.Load4(" << bIn1 << "u + r1 + 16u);\n";
+    os << "    const uint outRel = (y + 1u) * " << s64 << "u + (x + 1u) * 16u;\n";
+    os << "    ScratchBuffer.Store4(" << (bOut + 0u * pl64) << "u + outRel, Conv128to16P6(t0,t1,t2,t3,t4,t5,t6,t7, 0u,   0u));\n";
+    os << "    ScratchBuffer.Store4(" << (bOut + 1u * pl64) << "u + outRel, Conv128to16P6(t0,t1,t2,t3,t4,t5,t6,t7, 128u, 4u));\n";
+    os << "    ScratchBuffer.Store4(" << (bOut + 2u * pl64) << "u + outRel, Conv128to16P6(t0,t1,t2,t3,t4,t5,t6,t7, 256u, 8u));\n";
+    os << "    ScratchBuffer.Store4(" << (bOut + 3u * pl64) << "u + outRel, Conv128to16P6(t0,t1,t2,t3,t4,t5,t6,t7, 384u, 12u));\n";
+    os << "}\n";
+    return writeTextFile(outPath, os.str());
+}
+
+// ============================================================================
 // 10. PASS 7 & PASS 8 (64->128->64 Wave64 Direct-Load Zero-Alloca dot4)
 // ============================================================================
 static inline bool generatePass64HLSL(const QuantBlock& qb, const char* entryName, bool isPass8, bool is1080p, const std::string& outPath) {
@@ -1701,9 +1792,10 @@ void fsr4_model_v07_fp8_no_scale_pass9(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 }
 
 // ============================================================================
-// 12. PASS 11 (32->64->32 Wave64 Direct-Load Zero-Alloca + 2x2 Up + pass2 Skip)
+// 12. PASS 11 (32->64->32 Direct-Load Zero-Alloca + 2x2 Up + pass2 Skip)
+//     Supports both RDNA 3 (64,1,1 + CsTensorSizes) and RDNA 2 Navi2 (8,4,1 2D dispatch)!
 // ============================================================================
-static inline bool generatePass11HLSL(const QuantBlock& qb, const QuantConv& qup, bool is1080p, const std::string& outPath) {
+static inline bool generatePass11HLSL(const QuantBlock& qb, const QuantConv& qup, bool is1080p, const std::string& outPath, bool is2d8x4 = false) {
     uint32_t maxX = is1080p ? 479u : 959u, maxY = is1080p ? 269u : 539u;
     uint32_t w16 = is1080p ? 960u : 1920u, h16 = is1080p ? 540u : 1080u;
     uint32_t s16 = is1080p ? 15392u : 30752u, s32 = is1080p ? 7712u : 15392u;
@@ -1726,8 +1818,9 @@ static inline bool generatePass11HLSL(const QuantBlock& qb, const QuantConv& qup
                 pack16_s8(&qup.wq[(sp * 16 + oc) * 32 + ip * 16], &wUpFlat[((sp * 16 + oc) * 2 + ip) * 4]);
 
     std::ostringstream os;
-    os << "// NoExcuse-SR Wave64 FP8-Derived pass11 (32ch ResBlock + 2x2 Up + pass2 Skip, bucket=" << (is1080p ? "A" : "B") << ")\n";
-    os << "cbuffer CsTensorSizes : register(b0) { uint4 tensorSizes[17]; };\n";
+    os << "// NoExcuse-SR FP8-Derived pass11 (32ch ResBlock + 2x2 Up + pass2 Skip, bucket=" << (is1080p ? "A" : "B")
+       << (is2d8x4 ? ", RDNA2 8x4" : ", RDNA3 64x1") << ")\n";
+    if (!is2d8x4) os << "cbuffer CsTensorSizes : register(b0) { uint4 tensorSizes[17]; };\n";
     os << "RWByteAddressBuffer ScratchBuffer : register(u13);\n\n";
     emitConstU4Array(os, "W1", w1Flat);
     emitConstU4Array(os, "W2", w2Flat);
@@ -1799,15 +1892,19 @@ uint4 Conv32to16Up(uint4 r0, uint4 r1, uint wb, uint4 encSkip) {
     o.w = PackResF4(encSkip.w, a, KU[3], DU[3], KSU[3]);
     return o;
 }
-
-[WaveSize(64)]
-[numthreads(64, 1, 1)]
-void fsr4_model_v07_fp8_no_scale_pass11(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
-    const uint x = gid.x * 64u + gtid, y = gid.y;
 )HLSL";
-    os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
-    os << "    const uint2 dim = tensorSizes[11].xy;\n";
-    os << "    if (x >= dim.x || y >= dim.y) return;\n";
+
+    if (is2d8x4) {
+        os << "\n[WaveSize(32)]\n[numthreads(8, 4, 1)]\nvoid fsr4_model_v07_fp8_no_scale_pass11(uint3 dtid : SV_DispatchThreadID) {\n";
+        os << "    const uint x = dtid.x, y = dtid.y;\n";
+        os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
+    } else {
+        os << "\n[WaveSize(64)]\n[numthreads(64, 1, 1)]\nvoid fsr4_model_v07_fp8_no_scale_pass11(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {\n";
+        os << "    const uint x = gid.x * 64u + gtid, y = gid.y;\n";
+        os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
+        os << "    const uint2 dim = tensorSizes[11].xy;\n";
+        os << "    if (x >= dim.x || y >= dim.y) return;\n";
+    }
     os << "    int4 a0 = int4(0,0,0,0), a1 = int4(0,0,0,0), a2 = int4(0,0,0,0), a3 = int4(0,0,0,0);\n";
     os << "    uint4 skip0 = uint4(0,0,0,0);\n";
     os << "    const uint base0 = " << bIn0 << "u + y * " << s32 << "u + x * 16u;\n";
@@ -2240,7 +2337,377 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     os << R"HLSL(            rw_mlsr_output_color[uint2(ox, oy)] = min(max(outC, 0.0f), 64000.0f);
         }
     } else {
-        [loop] for (uint sp = 0u; sp < 4u; ++sp) {
+        [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
+            uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
+            rw_recurrent_0[uint2(ox, oy)] = half4(1.0f / (exp2(spRec[sp]) + 1.0f));
+            float4 kp = spKer[sp];
+            float e2  = exp2(kp.x);
+            float rho = (e2 - 1.0f) / (e2 + 1.0f);
+            float gx  = 2.0f / (exp2(kp.y) + 1.0f);
+            float gy  = 2.0f / (exp2(kp.z) + 1.0f);
+            float gx2 = (gx * gx) * K_GAUSS, gy2 = (gy * gy) * K_GAUSS;
+            float cxy = ((rho * 2.0f) * gx * gy) * K_GAUSS;
+
+            float cx = (float(ox) + 0.5f) * inv_scale.x + (jitter.x - 0.5f);
+            float cy = (float(oy) + 0.5f) * inv_scale.y + (jitter.y - 0.5f);
+            int ix = int(round(cx)), iy = int(round(cy));
+            float3 sumC = float3(0.0f, 0.0f, 0.0f);
+            float  sumW = 0.0f;
+            [loop] for (int ky = -1; ky <= 1; ++ky) {
+                int sy = clamp(iy + ky, 0, maxLrY);
+                float fy = (float(uint(iy + ky)) - cy) * scale.y;
+                float fy_cxy = fy * cxy, fy2_g = (fy * fy) * gy2;
+                [unroll] for (int kx = -1; kx <= 1; ++kx) {
+                    int sx = clamp(ix + kx, 0, maxLrX);
+                    float fx = (float(uint(ix + kx)) - cx) * scale.x;
+                    float w = exp2((fy_cxy + fx * gx2) * fx + fy2_g);
+                    float3 rawC = r_input_color.Load(int3(sx, sy, 0));
+)HLSL";
+    if (pl.colorSpace == 1) {
+        os << "                    float3 tc = rawC;\n";
+    } else if (pl.colorSpace == 2) {
+        os << "                    float3 linHi = exp2(log2(max((rawC + 0.055f) * (1.0f / 1.055f), 1e-7f)) * 2.4f);\n"
+           << "                    float3 linLo = rawC * (1.0f / 12.92f);\n"
+           << "                    float3 linC  = float3(rawC.x < 0.04045f ? linLo.x : linHi.x, rawC.y < 0.04045f ? linLo.y : linHi.y, rawC.z < 0.04045f ? linLo.z : linHi.z);\n"
+           << "                    float3 tc = max(log2(linC * 150.0f + 1.0f) * K_LOG_SCALE, 0.0f);\n";
+    } else if (pl.colorSpace == 3) {
+        os << "                    float3 pqP  = exp2(log2(max(saturate(rawC), 1e-7f)) * (1.0f / 78.84375f));\n"
+           << "                    float3 linC = max(exp2(log2(max(max(pqP - 0.8359375f, 0.0f) / max(18.8515625f - 18.6875f * pqP, 1e-7f), 1e-7f)) * (1.0f / 0.1593017578125f)) * (10000.0f / 300.0f), 0.0f);\n"
+           << "                    float3 tc = max(log2(linC * 150.0f + 1.0f) * K_LOG_SCALE, 0.0f);\n";
+    } else {
+        os << "                    float3 tc = max(log2(rawC * exp150 + 1.0f) * K_LOG_SCALE, 0.0f);\n";
+    }
+    os << R"HLSL(                    sumC += tc * w; sumW += w;
+                }
+            }
+            float3 upC = sumC * (1.0f / sumW);
+            float alpha = 1.0f / (exp2(kp.w) + 1.0f);
+            float3 repC = float3(r_reprojected_color.Load(int3(ox, oy, 0)));
+            float3 histC = repC * alpha + (1.0f - alpha) * upC;
+            rw_history_color[uint2(ox, oy)] = histC;
+            float3 outC = histC;
+)HLSL";
+    if (pl.colorSpace == 0) {
+        os << "            if (rcas_enabled == 0u) outC = max((exp2(histC * K_INV_LOG) - 1.0f) * invExp150, 0.0f);\n";
+    } else if (pl.colorSpace == 2) {
+        os << "            if (rcas_enabled == 0u) {\n"
+           << "                float3 linO = max((exp2(histC * K_INV_LOG) - 1.0f) * invExp150, 0.0f);\n"
+           << "                float3 srHi = 1.055f * exp2(log2(max(linO, 1e-7f)) * (1.0f / 2.4f)) - 0.055f;\n"
+           << "                float3 srLo = linO * 12.92f;\n"
+           << "                outC = float3(linO.x < 0.0031308f ? srLo.x : srHi.x, linO.y < 0.0031308f ? srLo.y : srHi.y, linO.z < 0.0031308f ? srLo.z : srHi.z);\n"
+           << "            }\n";
+    } else if (pl.colorSpace == 3) {
+        os << "            if (rcas_enabled == 0u) {\n"
+           << "                float3 linO = max((exp2(histC * K_INV_LOG) - 1.0f) * invExp150, 0.0f);\n"
+           << "                float3 pqY  = exp2(log2(max(saturate(linO * (300.0f / 10000.0f)), 1e-7f)) * 0.1593017578125f);\n"
+           << "                outC = max(exp2(log2(max((0.8359375f + 18.8515625f * pqY) / (1.0f + 18.6875f * pqY), 1e-7f)) * 78.84375f), 0.0f);\n"
+           << "            }\n";
+    }
+    os << R"HLSL(            rw_mlsr_output_color[uint2(ox, oy)] = min(max(outC, 0.0f), 64000.0f);
+        }
+    }
+}
+)HLSL";
+    return writeTextFile(outPath, os.str());
+}
+
+// ============================================================================
+// 13B. POSTPASS RDNA 2 (Wave64 Zero-Alloca DP4A + 9 KB Dual-Reuse LDS + Folded exp2, ZERO WMMA!)
+// ============================================================================
+static inline bool generatePostpassRDNA2HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath) {
+    std::vector<uint32_t> w1Flat(144 * 4), w2Flat(32 * 4), w3Flat(32 * 4), w4Flat(32 * 4);
+    for (int t = 0; t < 9; ++t)
+        for (int oc = 0; oc < 16; ++oc)
+            pack16_s8(&nm.pp.w1.wq[(t * 16 + oc) * 16], &w1Flat[(t * 16 + oc) * 4]);
+    for (int oc = 0; oc < 32; ++oc)
+        pack16_s8(&nm.pp.w2.wq[oc * 16], &w2Flat[oc * 4]);
+    for (int oc = 0; oc < 16; ++oc)
+        for (int ip = 0; ip < 2; ++ip)
+            pack16_s8(&nm.pp.w3.wq[oc * 32 + ip * 16], &w3Flat[(oc * 2 + ip) * 4]);
+    for (int oc = 0; oc < 32; ++oc)
+        pack16_s8(&nm.pp_w4.wq[oc * 16], &w4Flat[oc * 4]);
+
+    std::vector<float> k4Rec(16), d4Rec(16), k4Ker(16), d4Ker(16);
+    for (int sp = 0; sp < 4; ++sp) {
+        for (int i = 0; i < 4; ++i) {
+            k4Rec[sp*4 + i] = nm.pp_w4.k[sp*8 + i];
+            d4Rec[sp*4 + i] = nm.pp_w4.d[sp*8 + i];
+            k4Ker[sp*4 + i] = nm.pp_w4.k[sp*8 + 4 + i];
+            d4Ker[sp*4 + i] = nm.pp_w4.d[sp*8 + 4 + i];
+        }
+    }
+
+    std::ostringstream os;
+    os << "// NoExcuse-SR RDNA 2 Wave64 Zero-Alloca DP4A + 9 KB LDS postpass (rowStride=" << pl.rowStride << ")\n";
+    os << R"HLSL(cbuffer MLSR_Optimized_Constants : register(b1) {
+    float2 inv_size;
+    float2 scale;
+    float2 inv_scale;
+    float2 jitter;
+    float2 mv_scale;
+    float2 tex_size;
+    float2 max_renderSize;
+    float2 fMotionVectorJitterCancellation;
+    uint   width;
+    uint   height;
+    uint   reset;
+    uint   width_lr;
+    uint   height_lr;
+    float  preExposure;
+    float  previous_preExposure;
+    uint   rcas_enabled;
+    float  rcas_sharpness;
+    float  pad;
+};
+
+Texture2D<float3>   r_input_color           : register(t3);
+Texture2D<half3>    r_reprojected_color     : register(t9);
+)HLSL";
+    if (pl.useInputExposure) {
+        os << "Texture2D<float>    r_input_exposure        : register(t6);\n";
+        os << "RWTexture2D<float>  rw_auto_exposure_texture: register(u9);\n";
+    } else if (pl.colorSpace == 0) {
+        os << "Texture2D<float>    r_auto_exposure_texture : register(t17);\n";
+    }
+    os << R"HLSL(RWByteAddressBuffer ScratchBuffer           : register(u13);
+RWTexture2D<float3> rw_history_color        : register(u1);
+RWTexture2D<float3> rw_mlsr_output_color    : register(u2);
+RWTexture2D<half4>  rw_recurrent_0          : register(u6);
+
+groupshared uint sMem[2304];
+
+)HLSL";
+    emitConstU4Array(os, "W1", w1Flat);
+    emitConstU4Array(os, "W2", w2Flat);
+    emitConstU4Array(os, "W3", w3Flat);
+    emitConstU4Array(os, "W4", w4Flat);
+    emitConstF4Array(os, "K1", nm.pp.w1.k); emitConstF4Array(os, "D1", nm.pp.w1.d);
+    emitConstF4Array(os, "K2", nm.pp.w2.k); emitConstF4Array(os, "D2", nm.pp.w2.d);
+    emitConstF4Array(os, "K3", nm.pp.w3.k); emitConstF4Array(os, "D3", nm.pp.w3.d); emitConstF4Array(os, "KS3", nm.pp.w3.ks);
+    emitConstF4Array(os, "K4_REC", k4Rec); emitConstF4Array(os, "D4_REC", d4Rec);
+    emitConstF4Array(os, "K4_KER", k4Ker); emitConstF4Array(os, "D4_KER", d4Ker);
+
+    os << R"HLSL(
+int Dot16(uint4 v, uint4 w, int acc) {
+    acc = dot4add_i8packed(v.x, w.x, acc);
+    acc = dot4add_i8packed(v.y, w.y, acc);
+    acc = dot4add_i8packed(v.z, w.z, acc);
+    acc = dot4add_i8packed(v.w, w.w, acc);
+    return acc;
+}
+uint PackF4(int4 a, float4 k, float4 d) {
+    return uint(pack_clamp_s8(int4(round(float4(a) * k + d))));
+}
+uint PackResF4(uint skipPk, int4 a, float4 k, float4 d, float4 ks) {
+    int4 s = unpack_s8s32(int8_t4_packed(skipPk));
+    return uint(pack_clamp_s8(int4(round(float4(a) * k + float4(s) * ks + d))));
+}
+void AccTap16(uint4 v, uint wb, inout int4 a0, inout int4 a1, inout int4 a2, inout int4 a3) {
+    a0.x = Dot16(v, W1[wb+0u],  a0.x); a0.y = Dot16(v, W1[wb+1u],  a0.y); a0.z = Dot16(v, W1[wb+2u],  a0.z); a0.w = Dot16(v, W1[wb+3u],  a0.w);
+    a1.x = Dot16(v, W1[wb+4u],  a1.x); a1.y = Dot16(v, W1[wb+5u],  a1.y); a1.z = Dot16(v, W1[wb+6u],  a1.z); a1.w = Dot16(v, W1[wb+7u],  a1.w);
+    a2.x = Dot16(v, W1[wb+8u],  a2.x); a2.y = Dot16(v, W1[wb+9u],  a2.y); a2.z = Dot16(v, W1[wb+10u], a2.z); a2.w = Dot16(v, W1[wb+11u], a2.w);
+    a3.x = Dot16(v, W1[wb+12u], a3.x); a3.y = Dot16(v, W1[wb+13u], a3.y); a3.z = Dot16(v, W1[wb+14u], a3.z); a3.w = Dot16(v, W1[wb+15u], a3.w);
+}
+uint Conv16to4W2(uint4 v, uint wb, uint kb) {
+    int4 a = int4(Dot16(v, W2[wb+0u], 0), Dot16(v, W2[wb+1u], 0), Dot16(v, W2[wb+2u], 0), Dot16(v, W2[wb+3u], 0));
+    return PackF4(a, K2[kb], D2[kb]);
+}
+uint Conv32to4W3(uint4 h0, uint4 h1, uint wb, uint kb, uint sk) {
+    int4 a = int4(
+        Dot16(h1, W3[wb+1u], Dot16(h0, W3[wb+0u], 0)),
+        Dot16(h1, W3[wb+3u], Dot16(h0, W3[wb+2u], 0)),
+        Dot16(h1, W3[wb+5u], Dot16(h0, W3[wb+4u], 0)),
+        Dot16(h1, W3[wb+7u], Dot16(h0, W3[wb+6u], 0)));
+    return PackResF4(sk, a, K3[kb], D3[kb], KS3[kb]);
+}
+float4 Conv16to4W4(uint4 s3, uint wb, float4 k, float4 d) {
+    int4 a = int4(Dot16(s3, W4[wb+0u], 0), Dot16(s3, W4[wb+1u], 0), Dot16(s3, W4[wb+2u], 0), Dot16(s3, W4[wb+3u], 0));
+    return float4(a) * k + d;
+}
+void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {
+    uint ty = idx / 18u;
+    uint tx = idx - ty * 18u;
+    int sx = int(gx16) + int(tx) - 1;
+    int sy = int(gy16) + int(ty) - 1;
+    uint4 v = uint4(0u, 0u, 0u, 0u);
+    if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {
+        v = ScratchBuffer.Load4(uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
+    }
+    uint b = idx * 4u;
+    sMem[b + 0u] = v.x; sMem[b + 1u] = v.y; sMem[b + 2u] = v.z; sMem[b + 3u] = v.w;
+}
+
+[WaveSize(64)]
+[numthreads(256, 1, 1)]
+void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
+)HLSL";
+    if (pl.useInputExposure) {
+        os << "    if ((gid.x | gid.y | gtid) == 0u) {\n"
+           << "        float rawE0 = r_input_exposure.Load(int3(0, 0, 0));\n"
+           << "        rw_auto_exposure_texture[uint2(1, 0)] = (rawE0 == 0.0f) ? 1.0f : rawE0;\n"
+           << "    }\n";
+    }
+    os << R"HLSL(    const uint halfW = uint(int(width) / 2);
+    const uint halfH = uint(int(height) / 2);
+    const uint lx = gtid & 15u, ly = gtid >> 4;
+    const uint hx = gid.x * 16u + lx, hy = gid.y * 16u + ly;
+
+    LoadScratchElem(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));
+    if (gtid < 68u) LoadScratchElem(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));
+    GroupMemoryBarrierWithGroupSync();
+
+    int4 a0 = int4(0,0,0,0), a1 = int4(0,0,0,0), a2 = int4(0,0,0,0), a3 = int4(0,0,0,0);
+    uint4 skip0 = uint4(0,0,0,0);
+    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {
+        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {
+            uint li = ((ly + dy) * 18u + (lx + dx)) * 4u;
+            uint4 v = uint4(sMem[li], sMem[li+1u], sMem[li+2u], sMem[li+3u]);
+            if (dy == 1u && dx == 1u) skip0 = v;
+            AccTap16(v, (dy * 3u + dx) * 16u, a0, a1, a2, a3);
+        }
+    }
+    const uint4 s1 = uint4(PackF4(a0, K1[0], D1[0]), PackF4(a1, K1[1], D1[1]), PackF4(a2, K1[2], D1[2]), PackF4(a3, K1[3], D1[3]));
+    const uint4 h0 = uint4(Conv16to4W2(s1, 0u, 0u),  Conv16to4W2(s1, 4u, 1u),  Conv16to4W2(s1, 8u, 2u),  Conv16to4W2(s1, 12u, 3u));
+    const uint4 h1 = uint4(Conv16to4W2(s1, 16u, 4u), Conv16to4W2(s1, 20u, 5u), Conv16to4W2(s1, 24u, 6u), Conv16to4W2(s1, 28u, 7u));
+    const uint4 s3 = uint4(
+        Conv32to4W3(h0, h1, 0u,  0u, skip0.x),
+        Conv32to4W3(h0, h1, 8u,  1u, skip0.y),
+        Conv32to4W3(h0, h1, 16u, 2u, skip0.z),
+        Conv32to4W3(h0, h1, 24u, 3u, skip0.w));
+
+    float4 spRec[4], spKer[4];
+    spRec[0] = Conv16to4W4(s3,  0u, K4_REC[0], D4_REC[0]);
+    spKer[0] = Conv16to4W4(s3,  4u, K4_KER[0], D4_KER[0]);
+    spRec[1] = Conv16to4W4(s3,  8u, K4_REC[1], D4_REC[1]);
+    spKer[1] = Conv16to4W4(s3, 12u, K4_KER[1], D4_KER[1]);
+    spRec[2] = Conv16to4W4(s3, 16u, K4_REC[2], D4_REC[2]);
+    spKer[2] = Conv16to4W4(s3, 20u, K4_KER[2], D4_KER[2]);
+    spRec[3] = Conv16to4W4(s3, 24u, K4_REC[3], D4_REC[3]);
+    spKer[3] = Conv16to4W4(s3, 28u, K4_KER[3], D4_KER[3]);
+
+)HLSL";
+    if (pl.colorSpace == 0) {
+        if (pl.useInputExposure) {
+            os << "    float rawExp    = r_input_exposure.Load(int3(0, 0, 0));\n"
+               << "    float expGain   = ((rawExp == 0.0f) ? 1.0f : rawExp) / preExposure;\n"
+               << "    float exp150    = expGain * 150.0f;\n"
+               << "    float invExp150 = asfloat(0x3BDA740Eu) / expGain;\n";
+        } else {
+            os << "    float expGain   = r_auto_exposure_texture.Load(int3(0, 0, 0)) / preExposure;\n"
+               << "    float exp150    = expGain * 150.0f;\n"
+               << "    float invExp150 = asfloat(0x3BDA740Eu) / expGain;\n";
+        }
+    } else if (pl.colorSpace == 2 || pl.colorSpace == 3) {
+        os << "    float invExp150 = asfloat(0x3BDA740Eu);\n";
+    }
+    os << R"HLSL(    const float K_LOG_SCALE = asfloat(0x3DA6A830u);
+    const float K_GAUSS     = asfloat(0xC050FDD8u);
+    const float K_INV_LOG   = asfloat(0x41449E88u);
+
+    int ox0 = int(gid.x * 32u), oy0 = int(gid.y * 32u);
+    int lrMinX = int(round((float(ox0) + 0.5f) * inv_scale.x + (jitter.x - 0.5f))) - 1;
+    int lrMinY = int(round((float(oy0) + 0.5f) * inv_scale.y + (jitter.y - 0.5f))) - 1;
+    int lrMaxX = int(round((float(ox0 + 31) + 0.5f) * inv_scale.x + (jitter.x - 0.5f))) + 1;
+    int lrMaxY = int(round((float(oy0 + 31) + 0.5f) * inv_scale.y + (jitter.y - 0.5f))) + 1;
+    int lrW = lrMaxX - lrMinX + 1, lrH = lrMaxY - lrMinY + 1, totLr = lrW * lrH;
+    bool useColorLds = (lrW > 0 && lrH > 0 && totLr <= 768);
+
+    GroupMemoryBarrierWithGroupSync();
+    if (useColorLds) {
+        int maxLrX = int(width_lr) - 1, maxLrY = int(height_lr) - 1;
+        for (int idx = int(gtid); idx < totLr; idx += 256) {
+            int cy = idx / lrW, cx = idx - cy * lrW;
+            int sx = clamp(lrMinX + cx, 0, maxLrX), sy = clamp(lrMinY + cy, 0, maxLrY);
+            float3 rawC = r_input_color.Load(int3(sx, sy, 0));
+)HLSL";
+    if (pl.colorSpace == 1) {
+        os << "            float3 tc = rawC;\n";
+    } else if (pl.colorSpace == 2) {
+        os << "            float3 linHi = exp2(log2(max((rawC + 0.055f) * (1.0f / 1.055f), 1e-7f)) * 2.4f);\n"
+           << "            float3 linLo = rawC * (1.0f / 12.92f);\n"
+           << "            float3 linC  = float3(rawC.x < 0.04045f ? linLo.x : linHi.x, rawC.y < 0.04045f ? linLo.y : linHi.y, rawC.z < 0.04045f ? linLo.z : linHi.z);\n"
+           << "            float3 tc = max(log2(linC * 150.0f + 1.0f) * K_LOG_SCALE, 0.0f);\n";
+    } else if (pl.colorSpace == 3) {
+        os << "            float3 pqP  = exp2(log2(max(saturate(rawC), 1e-7f)) * (1.0f / 78.84375f));\n"
+           << "            float3 linC = max(exp2(log2(max(max(pqP - 0.8359375f, 0.0f) / max(18.8515625f - 18.6875f * pqP, 1e-7f), 1e-7f)) * (1.0f / 0.1593017578125f)) * (10000.0f / 300.0f), 0.0f);\n"
+           << "            float3 tc = max(log2(linC * 150.0f + 1.0f) * K_LOG_SCALE, 0.0f);\n";
+    } else {
+        os << "            float3 tc = max(log2(rawC * exp150 + 1.0f) * K_LOG_SCALE, 0.0f);\n";
+    }
+    os << R"HLSL(            int b = idx * 3;
+            sMem[b + 0] = asuint(tc.x); sMem[b + 1] = asuint(tc.y); sMem[b + 2] = asuint(tc.z);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (hx >= halfW || hy >= halfH) return;
+    int maxLrX = int(width_lr) - 1, maxLrY = int(height_lr) - 1;
+
+    if (useColorLds) {
+        [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
+            uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
+            rw_recurrent_0[uint2(ox, oy)] = half4(1.0f / (exp2(spRec[sp]) + 1.0f));
+
+            float4 kp = spKer[sp];
+            float e2  = exp2(kp.x);
+            float rho = (e2 - 1.0f) / (e2 + 1.0f);
+            float gx  = 2.0f / (exp2(kp.y) + 1.0f);
+            float gy  = 2.0f / (exp2(kp.z) + 1.0f);
+            float gx2 = (gx * gx) * K_GAUSS, gy2 = (gy * gy) * K_GAUSS;
+            float cxy = ((rho * 2.0f) * gx * gy) * K_GAUSS;
+
+            float cx = (float(ox) + 0.5f) * inv_scale.x + (jitter.x - 0.5f);
+            float cy = (float(oy) + 0.5f) * inv_scale.y + (jitter.y - 0.5f);
+            int ix = int(round(cx)), iy = int(round(cy));
+            float fx0 = (float(uint(ix - 1)) - cx) * scale.x;
+            float fx1 = (float(uint(ix    )) - cx) * scale.x;
+            float fx2 = (float(uint(ix + 1)) - cx) * scale.x;
+            float fx0_g = fx0 * gx2, fx1_g = fx1 * gx2, fx2_g = fx2 * gx2;
+
+            float3 sumC = float3(0.0f, 0.0f, 0.0f);
+            float  sumW = 0.0f;
+            int rowBase = (iy - 1 - lrMinY) * lrW + (ix - 1 - lrMinX);
+            [unroll] for (int ky = -1; ky <= 1; ++ky) {
+                float fy = (float(uint(iy + ky)) - cy) * scale.y;
+                float fy_cxy = fy * cxy, fy2_g = (fy * fy) * gy2;
+                int li = rowBase * 3;
+                float w0 = exp2((fy_cxy + fx0_g) * fx0 + fy2_g);
+                float3 c0 = float3(asfloat(sMem[li]), asfloat(sMem[li+1]), asfloat(sMem[li+2]));
+                float w1 = exp2((fy_cxy + fx1_g) * fx1 + fy2_g);
+                float3 c1 = float3(asfloat(sMem[li+3]), asfloat(sMem[li+4]), asfloat(sMem[li+5]));
+                float w2 = exp2((fy_cxy + fx2_g) * fx2 + fy2_g);
+                float3 c2 = float3(asfloat(sMem[li+6]), asfloat(sMem[li+7]), asfloat(sMem[li+8]));
+                sumC += c0 * w0 + c1 * w1 + c2 * w2;
+                sumW += w0 + w1 + w2;
+                rowBase += lrW;
+            }
+            float3 upC = sumC * (1.0f / sumW);
+            float alpha = 1.0f / (exp2(kp.w) + 1.0f);
+            float3 repC = float3(r_reprojected_color.Load(int3(ox, oy, 0)));
+            float3 histC = repC * alpha + (1.0f - alpha) * upC;
+            rw_history_color[uint2(ox, oy)] = histC;
+            float3 outC = histC;
+)HLSL";
+    if (pl.colorSpace == 0) {
+        os << "            if (rcas_enabled == 0u) outC = max((exp2(histC * K_INV_LOG) - 1.0f) * invExp150, 0.0f);\n";
+    } else if (pl.colorSpace == 2) {
+        os << "            if (rcas_enabled == 0u) {\n"
+           << "                float3 linO = max((exp2(histC * K_INV_LOG) - 1.0f) * invExp150, 0.0f);\n"
+           << "                float3 srHi = 1.055f * exp2(log2(max(linO, 1e-7f)) * (1.0f / 2.4f)) - 0.055f;\n"
+           << "                float3 srLo = linO * 12.92f;\n"
+           << "                outC = float3(linO.x < 0.0031308f ? srLo.x : srHi.x, linO.y < 0.0031308f ? srLo.y : srHi.y, linO.z < 0.0031308f ? srLo.z : srHi.z);\n"
+           << "            }\n";
+    } else if (pl.colorSpace == 3) {
+        os << "            if (rcas_enabled == 0u) {\n"
+           << "                float3 linO = max((exp2(histC * K_INV_LOG) - 1.0f) * invExp150, 0.0f);\n"
+           << "                float3 pqY  = exp2(log2(max(saturate(linO * (300.0f / 10000.0f)), 1e-7f)) * 0.1593017578125f);\n"
+           << "                outC = max(exp2(log2(max((0.8359375f + 18.8515625f * pqY) / (1.0f + 18.6875f * pqY), 1e-7f)) * 78.84375f), 0.0f);\n"
+           << "            }\n";
+    }
+    os << R"HLSL(            rw_mlsr_output_color[uint2(ox, oy)] = min(max(outC, 0.0f), 64000.0f);
+        }
+    } else {
+        [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
             uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
             rw_recurrent_0[uint2(ox, oy)] = half4(1.0f / (exp2(spRec[sp]) + 1.0f));
             float4 kp = spKer[sp];

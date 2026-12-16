@@ -1,13 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    NoExcuse-SR Local Setup & Game Installer (RDNA 3 / RX 7000).
-    Compiles the 192-shader RDNA 4 FP8-derived INT8+WMMA cache locally from your own
-    official AMD FSR 4.1.2.4555 amd_fidelityfx_upscaler_dx12.dll and installs the proxy DLL.
+    NoExcuse-SR Local Setup & Game Installer (RDNA 2 RX 6000 & RDNA 3 RX 7000).
+    Auto-detects RDNA 2 vs RDNA 3, compiles all 192 RDNA 4 FP8-derived INT8 shaders locally
+    from your own official AMD FSR 4.1.2.4555 amd_fidelityfx_upscaler_dx12.dll, and installs the proxy DLL.
 #>
 param(
     [string]$GameDir = "",
     [string]$OfficialDll = "",
     [string]$DxcPath = "",
+    [switch]$Rdna2,
     [switch]$Uninstall
 )
 
@@ -16,9 +17,9 @@ $ScriptDir = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "FSR412_RDNA3_Opt"
 New-Item -ItemType Directory -Force -Path $LocalCache | Out-Null
 
-Write-Host "===================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v1.0.0 — RDNA 3 (RX 7000) Local Setup & Installer" -ForegroundColor Cyan
-Write-Host "===================================================================" -ForegroundColor Cyan
+Write-Host "=====================================================================" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v1.1.0 — RDNA 2 & RDNA 3 Local Setup & Installer" -ForegroundColor Cyan
+Write-Host "=====================================================================" -ForegroundColor Cyan
 
 if ($GameDir -eq "") {
     $GameDir = Read-Host "Enter full path to game folder containing amd_fidelityfx_upscaler_dx12.dll (e.g. D:\Cyberpunk2077\bin\x64)"
@@ -70,11 +71,14 @@ if ($DxcPath -eq "") {
 }
 if (!(Test-Path $DxcPath)) { throw "dxc.exe not found: $DxcPath" }
 
-# Compile local 192-shader cache if not already cached
-$cachedBin = Join-Path $LocalCache "fsr412_rdna3_opt_v100.bin"
+# Compile local 192-shader cache if not already cached (separate filename if -Rdna2 forced)
+$cacheTag  = if ($Rdna2) { "fsr412_opt_v110_rdna2.bin" } else { "fsr412_opt_v110.bin" }
+$cachedBin = Join-Path $LocalCache $cacheTag
 if (!(Test-Path $cachedBin)) {
-    Write-Host "`n[1/2] Compiling 192 RDNA 3 INT8+WMMA shaders locally (~60s, one-time)..." -ForegroundColor Cyan
-    & "$ScriptDir\fsr412_transpiler.exe" $OfficialDll $cachedBin --dxc $DxcPath --shaders "$ScriptDir\shaders"
+    Write-Host "`n[1/2] Compiling 192 optimized shaders locally (~60s, one-time; auto-detecting RDNA 2 / RDNA 3)..." -ForegroundColor Cyan
+    $txArgs = @($OfficialDll, $cachedBin, "--dxc", $DxcPath, "--shaders", "$ScriptDir\shaders")
+    if ($Rdna2) { $txArgs += "--rdna2" }
+    & "$ScriptDir\fsr412_transpiler.exe" @txArgs
     if ($LASTEXITCODE -ne 0) { throw "Local shader transpilation failed." }
 } else {
     Write-Host "[1/2] Reusing locally compiled shader cache: $cachedBin" -ForegroundColor Green
