@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    NoExcuse-SR Local Setup & Game Installer (RDNA 2 RX 6000 & RDNA 3 RX 7000).
-    Auto-detects RDNA 2 vs RDNA 3, compiles all 192 RDNA 4 FP8-derived INT8 shaders locally
-    from your own official AMD FSR 4.1.2.4555 amd_fidelityfx_upscaler_dx12.dll, and installs the proxy DLL.
+    NoExcuse-SR v2.1.0 Local Setup & Game Installer (RDNA 2 RX 6000 & RDNA 3 RX 7000).
+    Compiles all 384 unified shaders (FSR4+ Hybrid FP16+INT8 + FSR4- Half-Width Full 12-Pass U-Net)
+    locally from your own official AMD FSR 4.1.2.4555 amd_fidelityfx_upscaler_dx12.dll.
 #>
 param(
     [string]$GameDir = "",
@@ -18,7 +18,7 @@ $LocalCache = Join-Path $env:LOCALAPPDATA "FSR412_RDNA3_Opt"
 New-Item -ItemType Directory -Force -Path $LocalCache | Out-Null
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v1.1.0 — RDNA 2 & RDNA 3 Local Setup & Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v2.1.0 — FSR4+ / FSR4- Local Setup & Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 if ($GameDir -eq "") {
@@ -71,17 +71,17 @@ if ($DxcPath -eq "") {
 }
 if (!(Test-Path $DxcPath)) { throw "dxc.exe not found: $DxcPath" }
 
-# Compile local 192-shader cache if not already cached (separate filename if -Rdna2 forced)
-$cacheTag  = if ($Rdna2) { "fsr412_opt_v110_rdna2.bin" } else { "fsr412_opt_v110.bin" }
+# Compile local 384-shader unified cache (FSR4+ & FSR4-) if not already cached
+$cacheTag  = if ($Rdna2) { "fsr412_opt_v210_unified_rdna2.bin" } else { "fsr412_opt_v210_unified.bin" }
 $cachedBin = Join-Path $LocalCache $cacheTag
 if (!(Test-Path $cachedBin)) {
-    Write-Host "`n[1/2] Compiling 192 optimized shaders locally (~60s, one-time; auto-detecting RDNA 2 / RDNA 3)..." -ForegroundColor Cyan
-    $txArgs = @($OfficialDll, $cachedBin, "--dxc", $DxcPath, "--shaders", "$ScriptDir\shaders")
+    Write-Host "`n[1/2] Compiling 384 unified shaders locally (FSR4+ & Flat FSR4-, ~90s one-time)..." -ForegroundColor Cyan
+    $txArgs = @($OfficialDll, $cachedBin, "--turbo", "--dxc", $DxcPath, "--shaders", "$ScriptDir\shaders")
     if ($Rdna2) { $txArgs += "--rdna2" }
     & "$ScriptDir\fsr412_transpiler.exe" @txArgs
     if ($LASTEXITCODE -ne 0) { throw "Local shader transpilation failed." }
 } else {
-    Write-Host "[1/2] Reusing locally compiled shader cache: $cachedBin" -ForegroundColor Green
+    Write-Host "[1/2] Reusing locally compiled unified shader cache: $cachedBin" -ForegroundColor Green
 }
 
 Write-Host "[2/2] Installing NoExcuse-SR into $GameDir..." -ForegroundColor Cyan
@@ -92,5 +92,6 @@ Copy-Item $OfficialDll $origDll -Force
 Copy-Item (Join-Path $ScriptDir "amd_fidelityfx_upscaler_dx12.dll") $targetDll -Force
 Copy-Item $cachedBin $targetBin -Force
 
-Write-Host "`n[SUCCESS] NoExcuse-SR installed in $GameDir!" -ForegroundColor Green
+Write-Host "`n[SUCCESS] NoExcuse-SR v2.1.0 installed in $GameDir!" -ForegroundColor Green
+Write-Host "  Press [Home] in-game to live-switch FSR4+ <-> FSR4- (auto-merges into NoExcuse-FG v1.5.8+ menu when installed)." -ForegroundColor Cyan
 Write-Host "  Check log after launching game: $LocalCache\fsr412_rdna3_opt.log" -ForegroundColor Gray

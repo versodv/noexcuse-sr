@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         printf("NoExcuse-SR: RDNA 4 FP8-Derived RDNA 2 & RDNA 3 Transpiler (Dual-Bucket: <=1080p & 1440p-4K)\n");
-        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>] [--rdna2]\n", argv[0]);
+        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>] [--rdna2] [--turbo]\n", argv[0]);
         return 1;
     }
 
@@ -218,6 +218,7 @@ int main(int argc, char** argv) {
     std::string cliDxc;
     fs::path shadersDir = exeDir / "shaders";
     bool forceRdna2 = false;
+    bool turboMode = false;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--dxc") == 0 && i + 1 < argc) {
@@ -226,6 +227,8 @@ int main(int argc, char** argv) {
             shadersDir = argv[++i];
         } else if (strcmp(argv[i], "--rdna2") == 0) {
             forceRdna2 = true;
+        } else if (strcmp(argv[i], "--turbo") == 0) {
+            turboMode = true;
         } else if (argv[i][0] != '-') {
             outBin = argv[i];
         }
@@ -441,6 +444,10 @@ int main(int argc, char** argv) {
     noexcuse::FSR4ModelFP8 mFp8A = noexcuse::loadModelFP8(fp8BlobA.data());
     noexcuse::NoExcuseModel neModelB = noexcuse::calibrateAndQuantize(mFp8B, 1.50f, false);
     noexcuse::NoExcuseModel neModelA = noexcuse::calibrateAndQuantize(mFp8A, 1.65f, true);
+    if (turboMode) {
+        noexcuse::fitTurboOddWeights(mFp8B, neModelB, false);
+        noexcuse::fitTurboOddWeights(mFp8A, neModelA, true);
+    }
     double calMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - calT0).count();
     printf("  Calibrated Model B (1.5x HR=1.50x) & Model A (3.0x 384x216 HR=1.65x) + Q3 MSE in %.1f ms\n", calMs);
 
@@ -465,15 +472,24 @@ int main(int argc, char** argv) {
             }
         }
     }
-    printf("  Target Arch  : %s\n",
+    printf("  Target Arch  : %s%s\n",
         useRdna2 ? "RDNA 2 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"
-                 : "RDNA 3 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)");
+                 : "RDNA 3 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)",
+        turboMode ? " + FSR4- (Half-Width 2x1 Full 12-Pass U-Net, Zero Sawtooth ~0.90ms)" : "");
 
     std::string prepassNeHlslB = (tmpDir / "prepass_ne_B.hlsl").string();
     std::string prepassNeHlslA = (tmpDir / "prepass_ne_A.hlsl").string();
-    if (!noexcuse::generatePrepassHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslB) ||
-        !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslA)) {
+    std::string prepassHwHlslB = (tmpDir / "prepass_hw_B.hlsl").string();
+    std::string prepassHwHlslA = (tmpDir / "prepass_hw_A.hlsl").string();
+    if (!noexcuse::generatePrepassHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslB, false) ||
+        !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslA, false)) {
         fprintf(stderr, "ERROR: Failed to generate NoExcuse-SR prepass HLSL from %s\n", (shadersDir / "prepass_opt.hlsl").string().c_str());
+        return 1;
+    }
+    if (turboMode &&
+        (!noexcuse::generatePrepassHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassHwHlslB, true) ||
+         !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassHwHlslA, true))) {
+        fprintf(stderr, "ERROR: Failed to generate NoExcuse-SR Half-Width prepass HLSL\n");
         return 1;
     }
 
@@ -484,53 +500,102 @@ int main(int argc, char** argv) {
     std::vector<BuiltEntry> built;
     bool allOk = true;
 
+    auto addHwEntry = [&](const CapturedShader& cs, uint32_t baseFlags, const std::string& tag,
+                          const std::string& hwCso, bool halfX) -> bool {
+        std::vector<uint8_t> hwBytes;
+        if (!readFileBytes(hwCso, hwBytes)) return false;
+        BuiltEntry beHw{};
+        memset(&beHw.hdr, 0, sizeof(beHw.hdr));
+        beHw.hdr.stockHash = cs.stockHash;
+        beHw.hdr.stockSize = static_cast<uint32_t>(cs.stockBytes.size());
+        beHw.hdr.optSize   = static_cast<uint32_t>(hwBytes.size());
+        beHw.hdr.flags     = baseFlags | fsr4opt::FLAG_TURBO_ODD_VARIANT | (halfX ? fsr4opt::FLAG_TURBO_HALF_X : 0u);
+        std::string hwTag  = tag + ":HW";
+        strncpy(beHw.hdr.name, hwTag.c_str(), sizeof(beHw.hdr.name) - 1);
+        beHw.optBytes = std::move(hwBytes);
+        built.push_back(std::move(beHw));
+        return true;
+    };
+
     printf("\n=== Compiling %zu NoExcuse-SR Shaders (All 14 Passes x Dual Bucket x Model B/A) ===\n", g_captured.size());
     for (size_t i = 0; i < g_captured.size(); ++i) {
         const auto& cs = g_captured[i];
         const auto& neModel = cs.isModelA ? neModelA : neModelB;
         const std::string& prepassNeHlsl = cs.isModelA ? prepassNeHlslA : prepassNeHlslB;
+        const std::string& prepassHwHlsl = cs.isModelA ? prepassHwHlslA : prepassHwHlslB;
         const char* bucketTag = cs.is1080p ? (cs.isModelA ? "A3" : "A") : (cs.isModelA ? "B3" : "B");
         std::string fullTag = std::string(bucketTag) + ":" + cs.name;
         std::string baseTmp = (tmpDir / ("s_" + std::to_string(i))).string();
         std::string genHlsl = baseTmp + "_ne.hlsl";
         std::string optCso  = baseTmp + "_opt.cso";
+        std::string hwHlsl  = baseTmp + "_hw.hlsl";
+        std::string hwCso   = baseTmp + "_hw.cso";
         uint32_t flags = (cs.is1080p ? fsr4opt::FLAG_BUCKET_1080P : 0u) | (cs.isModelA ? fsr4opt::FLAG_MODEL_A : 0u);
         bool ok = false;
 
         if (cs.name == "fsr4_model_v07_fp8_no_scale_prepass") {
-            std::string args = std::string("-T cs_6_6 -E ") + cs.name + " -enable-16bit-types -O3 ";
-            if (cs.is1080p) args += "-DBUCKET_1080P ";
-            if (cs.createFlags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) args += "-DDEPTH_INVERTED ";
-            if (cs.createFlags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) args += "-DDISP_RES_MV ";
-            if (cs.createFlags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) args += "-DJITTER_CANCEL ";
-            if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB) args += "-DCOLOR_SRGB ";
-            else if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) args += "-DCOLOR_PQ ";
-            else if (cs.createFlags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) args += "-DNON_LINEAR ";
-            else if (!(cs.createFlags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) args += "-DNO_AUTO_EXPOSURE ";
-            args += "\"" + prepassNeHlsl + "\" -Fo \"" + optCso + "\"";
+            std::string commonArgs = std::string("-T cs_6_6 -E ") + cs.name + " -enable-16bit-types -O3 ";
+            if (cs.is1080p) commonArgs += "-DBUCKET_1080P ";
+            if (cs.createFlags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) commonArgs += "-DDEPTH_INVERTED ";
+            if (cs.createFlags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) commonArgs += "-DDISP_RES_MV ";
+            if (cs.createFlags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) commonArgs += "-DJITTER_CANCEL ";
+            if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB) commonArgs += "-DCOLOR_SRGB ";
+            else if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) commonArgs += "-DCOLOR_PQ ";
+            else if (cs.createFlags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) commonArgs += "-DNON_LINEAR ";
+            else if (!(cs.createFlags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) commonArgs += "-DNO_AUTO_EXPOSURE ";
+            std::string args = commonArgs + "\"" + prepassNeHlsl + "\" -Fo \"" + optCso + "\"";
             char flTag[48]; snprintf(flTag, sizeof(flTag), "[0x%X/d%X]", cs.createFlags, cs.dispatchFlags);
             fullTag += flTag;
             ok = runProcess(dxcPath, args);
+            if (ok && turboMode) {
+                std::string hwArgs = commonArgs + "\"" + prepassHwHlsl + "\" -Fo \"" + hwCso + "\"";
+                ok = runProcess(dxcPath, hwArgs) && addHwEntry(cs, flags, fullTag, hwCso, false);
+            }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass3") {
-            if (noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl)) {
+            if (noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl, false)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+            if (ok && turboMode) {
+                ok = noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, hwHlsl, true) &&
+                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                     addHwEntry(cs, flags, fullTag, hwCso, true);
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass6") {
             // Wave64 Direct-Load DP4A beats Wave32 INT8 WMMA on BOTH RDNA 3 (-19%) and RDNA 2 (-41%) with 0 AmdExt!
-            if (noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
+            if (noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl, false)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+            if (ok && turboMode) {
+                ok = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, hwHlsl, true) &&
+                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                     addHwEntry(cs, flags, fullTag, hwCso, true);
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass7") {
-            if (noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl)) {
+            if (noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl, false)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+            if (ok && turboMode) {
+                ok = noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, hwHlsl, true) &&
+                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                     addHwEntry(cs, flags, fullTag, hwCso, true);
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass8") {
-            if (noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl)) {
+            if (noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl, false)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
+            if (ok && turboMode) {
+                ok = noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, hwHlsl, true) &&
+                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass9") {
-            if (noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl)) {
+            if (noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl, false)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+            if (ok && turboMode) {
+                ok = noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, hwHlsl, true) &&
+                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                     addHwEntry(cs, flags, fullTag, hwCso, true);
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass11") {
             std::string stockCso = baseTmp + "_stock.cso";
@@ -540,8 +605,13 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl)) {
                 noexcuse::parseStockLayout(stockLl, pl11);
             }
-            if (noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4)) {
+            if (noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4, false)) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            }
+            if (ok && turboMode) {
+                ok = noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true) &&
+                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                     addHwEntry(cs, flags, fullTag, hwCso, true);
             }
         } else {
             // Layout-parsed passes (pass1,2,4,5,10,12,postpass): read ONLY ScratchBuffer offsets/flags from stock DXIL!
@@ -552,25 +622,40 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl) &&
                 noexcuse::parseStockLayout(stockLl, pl)) {
                 if (cs.name == "fsr4_model_v07_fp8_no_scale_postpass") {
-                    // Wave64 Internal-FP16 dot2add + VGPR-diet + 14 KB Dual-Reuse LDS (covers Native AA 1.0x too! 0 WMMA, 0 AmdExt — beats FP16 WMMA 0.259ms vs 0.386ms on RX 7800 XT!)
-                    if (noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl)) {
+                    // Wave64 Internal-FP16 dot2add + VGPR-diet + 9.1 KB Dual-Reuse LDS (covers Native AA 1.0x too!)
+                    if (noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl, 0u, false)) {
                         ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    }
+                    if (ok && turboMode) {
+                        ok = noexcuse::generatePostpassFP16HLSL(neModel, pl, hwHlsl, 0u, true) &&
+                             runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                             addHwEntry(cs, flags, fullTag, hwCso, false);
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass1" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass2" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass12") {
                     const auto& qb = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1
                                    : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2 : neModel.p12;
-                    if (noexcuse::generatePass16HLSL(qb, pl, genHlsl)) {
+                    if (noexcuse::generatePass16HLSL(qb, pl, genHlsl, false)) {
                         ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    }
+                    if (ok && turboMode) {
+                        ok = noexcuse::generatePass16HLSL(qb, pl, hwHlsl, true) &&
+                             runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                             addHwEntry(cs, flags, fullTag, hwCso, true);
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass4" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass5" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass10") {
                     const auto& qb = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4
                                    : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5 : neModel.p10;
-                    if (noexcuse::generatePass32HLSL(qb, pl, genHlsl)) {
+                    if (noexcuse::generatePass32HLSL(qb, pl, genHlsl, false)) {
                         ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    }
+                    if (ok && turboMode) {
+                        ok = noexcuse::generatePass32HLSL(qb, pl, hwHlsl, true) &&
+                             runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
+                             addHwEntry(cs, flags, fullTag, hwCso, true);
                     }
                 }
             }

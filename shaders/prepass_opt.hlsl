@@ -5,8 +5,10 @@
 
 #ifdef BUCKET_1080P
 #define STRIDE16 15392u
+#define BOUT16   12537792u
 #else
 #define STRIDE16 30752u
+#define BOUT16   49958592u
 #endif
 
 cbuffer MLSR_Optimized_Constants : register(b1)
@@ -59,6 +61,9 @@ static const float K_CHROMA_R    = asfloat(0x3F228F71u);
 static const float K_EPS         = asfloat(0x358637BDu);
 
 groupshared uint4 sF[4][64];
+#ifdef TURBO_ODD_WARP
+groupshared float2 sHalfPos[64];
+#endif
 
 float3 ToLog(float3 c, float gain150)
 {
@@ -100,6 +105,10 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
     uint py = (gid.y << 4u) | ltid.y;
 
     uint4 myFeat = uint4(0u, 0u, 0u, 0u);
+#ifdef TURBO_ODD_WARP
+    float2 oddHalfPos = float2(-1000.0f, -1000.0f);
+    bool   oobPixel   = (reset == 0u);
+#endif
 
     if (px < width && py < height)
     {
@@ -204,10 +213,16 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
 
                 float2 reprojPos = fpos + mv * float2(width, height);
                 float2 uv        = (reprojPos + 0.5f) / tex_size;
+#ifdef TURBO_ODD_WARP
+                oddHalfPos = clamp(reprojPos * 0.5f, float2(0.0f, 0.0f), float2(float((width >> 1u) - 1u), float((height >> 1u) - 1u)));
+#endif
 
                 if (reprojPos.x >= 0.0f && reprojPos.x <= float(width - 1u) &&
                     reprojPos.y >= 0.0f && reprojPos.y <= float(height - 1u))
                 {
+#ifdef TURBO_ODD_WARP
+                    oobPixel = false;
+#endif
                     float2 samplePos = uv * tex_size;
                     float2 tc1Floor  = floor(samplePos - 0.5f);
                     float2 tc1       = tc1Floor + 0.5f;
@@ -226,6 +241,19 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
                     float2 tc3  = (tc1Floor + 2.5f) / tex_size;
                     float2 tc12 = (tc1 + offset12) / tex_size;
 
+#ifdef PREPASS_5TAP
+                    float wTop = w12.x * w0.y;
+                    float wBot = w12.x * w3.y;
+                    float wLft = w0.x  * w12.y;
+                    float wRgt = w3.x  * w12.y;
+                    float wCtr = w12.x * w12.y;
+                    float invW = rcp(wCtr + wTop + wBot + wLft + wRgt);
+                    histColor = (float3(r_history_color.SampleLevel(g_history_sampler, float2(tc12.x, tc12.y), 0)) * wCtr
+                              +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc12.x, tc0.y),  0)) * wTop
+                              +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc12.x, tc3.y),  0)) * wBot
+                              +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc0.x,  tc12.y), 0)) * wLft
+                              +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc3.x,  tc12.y), 0)) * wRgt) * invW;
+#else
                     float3 r0 = (float3(r_history_color.SampleLevel(g_history_sampler, float2(tc12.x, tc0.y),  0)) * w12.x
                               +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc0.x,  tc0.y),  0)) * w0.x
                               +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc3.x,  tc0.y),  0)) * w3.x) * w0.y;
@@ -236,6 +264,7 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
                               +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc0.x,  tc3.y),  0)) * w0.x
                               +  float3(r_history_color.SampleLevel(g_history_sampler, float2(tc3.x,  tc3.y),  0)) * w3.x) * w3.y;
                     histColor = (r1 + r0) + r2;
+#endif
 
                     rec = float4(r_recurrent_0.SampleLevel(g_history_sampler, uv, 0));
                 }
@@ -250,6 +279,9 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
             }
         }
 
+#ifdef TURBO_ODD_WARP
+        if (oobPixel) histColor = curColor;
+#endif
         rw_reprojected_color[uint2(px, py)] = half3(histColor);
 
         float yCur  = curColor.r * K_LUMA_R + curColor.g * K_LUMA_G + curColor.b * K_LUMA_B;
@@ -267,6 +299,9 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
     uint qLane = (ltid.x & 1u) | ((ltid.y & 1u) << 1u);
     uint qIdx  = ((ltid.y >> 1u) << 3u) | (ltid.x >> 1u);
     sF[qLane][qIdx] = myFeat;
+#ifdef TURBO_ODD_WARP
+    if (qLane == 0u) sHalfPos[qIdx] = oddHalfPos;
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     if (gtid < 64u)
@@ -335,6 +370,10 @@ void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV
         uint outX    = (gid.x << 3u) | qx;
         uint outY    = ((gid.y << 3u) | 1u) + qy;
         uint outAddr = outY * STRIDE16 + (outX << 4u) + 16u;
+#ifdef TURBO_ODD_WARP
+        ScratchBuffer.Store4(BOUT16 + outAddr, packed);
+#else
         ScratchBuffer.Store4(outAddr, packed);
+#endif
     }
 }

@@ -27,11 +27,11 @@ g++ -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ `
     -ld3d12 -ldxgi -o dist\fsr412_transpiler.exe
 CheckExit "Build transpiler"
 
-Write-Host "=== [2/3] Building proxy amd_fidelityfx_upscaler_dx12.dll ==="
+Write-Host "=== [2/3] Building unified proxy amd_fidelityfx_upscaler_dx12.dll (FSR4+ / FSR4- + Post-DWM Overlay) ==="
 g++ -std=c++17 -O2 -s -shared -static -static-libgcc -static-libstdc++ `
     -Ithird_party\ffx_sdk -Isrc `
     src\proxy_dll.cpp src\proxy_dll.def `
-    -ld3d12 -o dist\amd_fidelityfx_upscaler_dx12.dll
+    -ld3d12 -lgdi32 -o dist\amd_fidelityfx_upscaler_dx12.dll
 CheckExit "Build proxy DLL"
 
 Write-Host "=== [3/3] Building pack_single_dll.exe ==="
@@ -45,8 +45,8 @@ Copy-Item "scripts\install_game.ps1","scripts\install_game.bat" "$distDir\" -For
 
 if ($OfficialDll -ne "") {
     if (!(Test-Path $OfficialDll)) { throw "Official DLL not found: $OfficialDll" }
-    Write-Host "`n=== Running local 192-shader NoExcuse-SR transpiler ==="
-    $argsList = @($OfficialDll, "$distDir\fsr412_rdna3_opt.bin", "--shaders", "$distDir\shaders")
+    Write-Host "`n=== Running local 384-shader NoExcuse-SR transpiler (FSR4+ & Half-Width 12P FSR4-) ==="
+    $argsList = @($OfficialDll, "$distDir\fsr412_rdna3_opt.bin", "--turbo", "--shaders", "$distDir\shaders")
     if ($DxcPath -ne "") { $argsList += @("--dxc", $DxcPath) }
     & "$distDir\fsr412_transpiler.exe" @argsList
     CheckExit "Run transpiler"

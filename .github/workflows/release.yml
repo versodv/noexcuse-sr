@@ -120,5 +120,5 @@ jobs:
           if ($env:IS_PRERELEASE -eq "true") {
             gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — NoExcuse-SR Preview" --notes-file "dist\RELEASE_NOTES.md" --prerelease
           } else {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Hybrid FP16+INT8 Super Resolution for AMD RDNA 2 & RDNA 3" --notes-file "dist\RELEASE_NOTES.md" --latest
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — FSR4+ & Flat Half-Width 12-Pass FSR4- + Unified NoExcuse-FG Menu" --notes-file "dist\RELEASE_NOTES.md" --latest
           }

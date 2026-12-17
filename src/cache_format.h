@@ -10,6 +10,9 @@ static constexpr uint32_t CACHE_VERSION = 2u;
 static constexpr uint32_t FLAG_NEEDS_AMD_EXT_UAV = 1u << 0;
 static constexpr uint32_t FLAG_BUCKET_1080P      = 1u << 1;
 static constexpr uint32_t FLAG_MODEL_A           = 1u << 2;
+static constexpr uint32_t FLAG_TURBO_ODD_VARIANT = 1u << 3;
+static constexpr uint32_t FLAG_TURBO_SKIP_ODD    = 1u << 4;
+static constexpr uint32_t FLAG_TURBO_HALF_X      = 1u << 5;
 
 #pragma pack(push, 1)
 struct CacheFileHeader {

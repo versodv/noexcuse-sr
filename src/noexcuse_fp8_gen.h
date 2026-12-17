@@ -426,12 +426,41 @@ struct NoExcuseModel {
     uint8_t pre_raw[1024];
     float   pre_b[16];
     float   inv_s_pre[16];
+    float   inv_s_p12[16];
+    float   odd_pw_w[16][32]; // Turbo Odd-frame PWLin [x0, ReLU(x0)] -> p12 (closed-form Ridge)
+    float   odd_pw_b[16];
     QuantBlock p1, p2, p4, p5, p7, p8, p9, p10, p11, p12, pp;
+    QuantBlock p1_flat; // Zero-sawtooth flat 3-pass FSR4- (prepass -> pass1_flat -> postpass)
+    std::vector<float> s_pre, s_p1_h, s_p12;
     QuantConv  p3_dn, p6_dn, p9_up, p11_up, pp_w4;
     // Hybrid Internal-FP16 blocks (exact FP8 weights + ScratchBuffer INT8 scales!)
     FP16Block   p1_f16, p2_f16, p12_f16, pp_f16;
     ConvWeights pp_w4_f16;
 };
+
+static inline bool solveSpdSmall(int n, int m, std::vector<double>& A, std::vector<double>& B) {
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double s = A[(size_t)i * n + j];
+            for (int k = 0; k < j; ++k) s -= A[(size_t)i * n + k] * A[(size_t)j * n + k];
+            if (i == j) { if (s <= 1e-12) return false; A[(size_t)i * n + j] = sqrt(s); }
+            else A[(size_t)i * n + j] = s / A[(size_t)j * n + j];
+        }
+    }
+    for (int col = 0; col < m; ++col) {
+        for (int i = 0; i < n; ++i) {
+            double s = B[(size_t)i * m + col];
+            for (int k = 0; k < i; ++k) s -= A[(size_t)i * n + k] * B[(size_t)k * m + col];
+            B[(size_t)i * m + col] = s / A[(size_t)i * n + i];
+        }
+        for (int i = n - 1; i >= 0; --i) {
+            double s = B[(size_t)i * m + col];
+            for (int k = i + 1; k < n; ++k) s -= A[(size_t)k * n + i] * B[(size_t)k * m + col];
+            B[(size_t)i * m + col] = s / A[(size_t)i * n + i];
+        }
+    }
+    return true;
+}
 
 static inline float cal_to_log(float x) {
     return std::max(log2f(std::max(x, 0.0f) * 150.0f + 1.0f) * 0.08137548f, 0.0f);
@@ -826,6 +855,8 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
     memcpy(nm.pre_b, m.pre_b, 64);
     auto preS = getS(ACT_PRE);
     for (int c = 0; c < 16; ++c) nm.inv_s_pre[c] = 1.0f / preS[c];
+    auto p12S = getS(ACT_P12_OUT);
+    for (int c = 0; c < 16; ++c) nm.inv_s_p12[c] = 1.0f / p12S[c];
 
     nm.p1 = qBlk(m.p1, ACT_PRE, ACT_P1_S1, ACT_P1_H, ACT_P1_OUT);
     nm.p2 = qBlk(m.p2, ACT_P1_OUT, ACT_P2_S1, ACT_P2_H, ACT_P2_OUT);
@@ -855,7 +886,263 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
     nm.p12_f16 = { m.p12, getS(ACT_P11_UP), getS(ACT_P12_OUT) };
     nm.pp_f16  = { m.pp,  getS(ACT_P12_OUT), {}               };
     nm.pp_w4_f16 = m.pp_w4;
+    nm.s_pre  = getS(ACT_PRE);
+    nm.s_p1_h = getS(ACT_P1_H);
+    nm.s_p12  = getS(ACT_P12_OUT);
+    nm.p1_flat = nm.p1;
     return nm;
+}
+
+// Dedicated clean forward-MV + bicubic-history Ridge fitter for Turbo Odd-frame PWLin [x0, ReLU(x0)] -> p12.
+// Keeps Exact calibrateAndQuantize() 100% bit-identical while giving Turbo accurate warm-history temporal statistics!
+static inline void fitTurboOddWeights(const FSR4ModelFP8& m, NoExcuseModel& nm, bool isModelA = false) {
+    auto runBlkFp8 = [&](const CalTensor& in, const BlockWeights& bw) {
+        CalTensor s1 = cal_conv3x3(in, bw.w1);
+        for (float& v : s1.d) v = q_fp8(v);
+        CalTensor w2In(in.W, in.H, in.C);
+        int spC = bw.w1.OC;
+        for (int y = 0; y < in.H; ++y) for (int x = 0; x < in.W; ++x) {
+            float* d = w2In.ptr(x, y);
+            memcpy(d, s1.ptr(x, y), spC * 4);
+            if (in.C > spC) memcpy(d + spC, in.ptr(x, y) + spC, (in.C - spC) * 4);
+        }
+        CalTensor h = cal_conv1x1(w2In, bw.w2, true);
+        for (float& v : h.d) v = q_fp8(v);
+        CalTensor out = cal_conv1x1(h, bw.w3, false, &in);
+        for (float& v : out.d) v = q_fp8(v);
+        return out;
+    };
+
+    const int W = isModelA ? 192 : 160, H = isModelA ? 112 : 96;
+    const int lrW = isModelA ? 64 : 107, lrH = isModelA ? 38 : 64;
+    const int hW = W / 2, hH = H / 2;
+    const float scX = (float)W / lrW, scY = (float)H / lrH, invScX = 1.0f / scX, invScY = 1.0f / scY;
+    const float K_GAUSS_C = -3.26549339f;
+    const float hxJ[4] = {0.0f, -0.25f, 0.25f, -0.125f}, hyJ[4] = {0.0f, 0.25f, -0.25f, 0.125f};
+    const float panDx[4] = {2.0f, -3.0f, 5.0f, 1.5f}, panDy[4] = {1.0f, 1.5f, -2.0f, -1.0f};
+
+    std::vector<double> oddA(33 * 33, 0.0), oddB(33 * 16, 0.0);
+    std::vector<double> flatA(33 * 33, 0.0), flatB(33 * 16, 0.0);
+    double oddW = 0.0, flatW = 0.0;
+
+    // Specialist Disocclusion / Lighting-Flash / Moving-Occluder / Reset trainer:
+    // Because PWLin is ONLY invoked when blkDiff > 0.18 (flashes, disocclusions, broken MVs),
+    // we train it specifically on exact RDNA 4 FP8 U-Net responses to real disocclusions, independent
+    // moving occluders, 5x-12x HDR flashes, dark-to-bright transitions, and reset frames (20x weight on blkDiff > 0.12).
+    for (int sid = 0; sid < 4; ++sid) {
+        std::vector<float> histColor((size_t)W * H * 3, 0.0f);
+        std::vector<float> recState((size_t)W * H * 4, 0.0f);
+        float vx = panDx[sid], vy = panDy[sid];
+        for (int fr = 0; fr < 4; ++fr) {
+            float jx = hxJ[fr], jy = hyJ[fr];
+            float shX = fr * vx, shY = fr * vy;
+            float fm = (fr == 2) ? ((sid == 0) ? 5.0f : (sid == 1) ? 0.15f : (sid == 2) ? 12.0f : 1.0f) : 1.0f;
+            std::vector<float> lrCol((size_t)lrW * lrH * 3);
+            for (int y = 0; y < lrH; ++y) for (int x = 0; x < lrW; ++x) {
+                float u = (x + 0.5f - jx) / lrW + shX / W;
+                float v = (y + 0.5f - jy) / lrH + shY / H;
+                float r = 0, g = 0, b = 0;
+                if (sid == 0) {
+                    // Bright HDR + independent moving dark occluders (disocclusion!) + 5x flash on fr==2
+                    r = (2.0f + 120.0f * expf(-((u - 0.5f)*(u - 0.5f) + (v - 0.5f)*(v - 0.5f)) * 30.0f)) * fm;
+                    g = r * 0.9f; b = r * 0.8f;
+                    float barX = 0.25f + 0.12f * fr;
+                    if (fabsf(u - barX) < 0.05f || (((int)(u * 60.0f + fr * 3.0f) % 5 == 0) && v > 0.2f && v < 0.8f)) {
+                        r = 0.002f; g = 0.002f; b = 0.003f;
+                    }
+                } else if (sid == 1) {
+                    // Dark interior -> sudden darkening/brightening + independent bright moving strip
+                    r = (0.01f + 0.04f * (0.5f + 0.5f * sinf(u * 40.0f + v * 30.0f))) * fm;
+                    g = r * 0.95f; b = r * 1.1f;
+                    float objY = 0.30f + 0.15f * fr;
+                    if (fabsf(v - objY) < 0.06f && u > 0.15f && u < 0.85f) { r = 15.0f; g = 6.0f; b = 2.0f; }
+                } else if (sid == 2) {
+                    // High-contrast neon + checker + independent moving neon bar + 12x flash on fr==2
+                    float chk = (sinf(u * 80.0f) * sinf(v * 60.0f) > 0.0f) ? 0.8f : 0.03f;
+                    r = chk * fm; g = chk * 0.7f * fm; b = (0.1f + 0.5f * v) * fm;
+                    if (fabsf(u - 0.5f - 0.08f * fr) < 0.04f) { r = 30.0f; g = 2.0f; b = 25.0f; }
+                } else {
+                    // Smooth sunset gradient + silhouette pole with mismatched MV on fr==2
+                    r = 0.05f + 1.8f * powf(std::max(1.0f - v, 0.0f), 2.0f);
+                    g = 0.03f + 0.8f * powf(std::max(1.0f - v, 0.0f), 2.5f);
+                    b = 0.08f + 0.4f * v;
+                    if (fabsf(u - 0.4f - 0.06f * fr) < 0.03f) { r = 0.002f; g = 0.003f; b = 0.002f; }
+                }
+                lrCol[((size_t)y * lrW + x) * 3 + 0] = std::max(r, 0.0f);
+                lrCol[((size_t)y * lrW + x) * 3 + 1] = std::max(g, 0.0f);
+                lrCol[((size_t)y * lrW + x) * 3 + 2] = std::max(b, 0.0f);
+            }
+
+            float mvSign = (sid == 3 && fr == 2) ? -1.0f : 1.0f;
+            std::vector<float> reproj((size_t)W * H * 3), feat((size_t)W * H * 8, 0.0f);
+            for (int py = 0; py < H; ++py) for (int px = 0; px < W; ++px) {
+                float lrX = px * invScX + (invScX * 0.5f - 0.5f) + jx;
+                float lrY = py * invScY + (invScY * 0.5f - 0.5f) + jy;
+                int p0x = (int)floorf(lrX), p0y = (int)floorf(lrY), p1x = p0x + 1, p1y = p0y + 1;
+                int c0x = std::min(std::max(p0x, 0), lrW - 1), c0y = std::min(std::max(p0y, 0), lrH - 1);
+                int c1x = std::min(std::max(p1x, 0), lrW - 1), c1y = std::min(std::max(p1y, 0), lrH - 1);
+                float dx0 = (p0x - lrX) * scX, dx1 = (p1x - lrX) * scX, dy0 = (p0y - lrY) * scY, dy1 = (p1y - lrY) * scY;
+                float wx0 = exp2f(dx0*dx0*K_GAUSS_C), wx1 = exp2f(dx1*dx1*K_GAUSS_C);
+                float wy0 = exp2f(dy0*dy0*K_GAUSS_C), wy1 = exp2f(dy1*dy1*K_GAUSS_C);
+                float w00 = wy0*wx0, w10 = wy0*wx1, w01 = wy1*wx0, w11 = wy1*wx1;
+                float wSum = w00 + w10 + w01 + w11, wMax = std::max(std::max(w00, w10), std::max(w01, w11));
+                float cur[3];
+                for (int c = 0; c < 3; ++c)
+                    cur[c] = (w00*cal_to_log(lrCol[((size_t)c0y*lrW+c0x)*3+c]) + w10*cal_to_log(lrCol[((size_t)c0y*lrW+c1x)*3+c])
+                            + w01*cal_to_log(lrCol[((size_t)c1y*lrW+c0x)*3+c]) + w11*cal_to_log(lrCol[((size_t)c1y*lrW+c1x)*3+c])) / wSum;
+                float alpha = wMax * 0.1f, hist[3] = {cur[0], cur[1], cur[2]}, rec[4] = {0, 0, 0, 0};
+                if (fr > 0) {
+                    float rpx = px + mvSign * vx, rpy = py + mvSign * vy;
+                    if (rpx >= 0 && rpx <= W - 1 && rpy >= 0 && rpy <= H - 1) {
+                        float ix = floorf(rpx), iy = floorf(rpy), fx = rpx - ix, fy = rpy - iy;
+                        float wx[4] = {((1-0.5f*fx)*fx-0.5f)*fx, (1.5f*fx-2.5f)*fx*fx+1, ((2-1.5f*fx)*fx+0.5f)*fx, (0.5f*fx-0.5f)*fx*fx};
+                        float wy[4] = {((1-0.5f*fy)*fy-0.5f)*fy, (1.5f*fy-2.5f)*fy*fy+1, ((2-1.5f*fy)*fy+0.5f)*fy, (0.5f*fy-0.5f)*fy*fy};
+                        hist[0] = hist[1] = hist[2] = 0.0f;
+                        for (int b = 0; b < 4; ++b) {
+                            int syy = std::min(std::max((int)iy + b - 1, 0), H - 1);
+                            for (int a = 0; a < 4; ++a) {
+                                int sxx = std::min(std::max((int)ix + a - 1, 0), W - 1);
+                                float w = wx[a] * wy[b];
+                                for (int c = 0; c < 3; ++c) hist[c] += histColor[((size_t)syy*W + sxx)*3 + c] * w;
+                            }
+                        }
+                        cal_sample_bilin(recState, W, H, 4, rpx, rpy, rec);
+                    } else hist[0] = hist[1] = hist[2] = 0.0f;
+                    for (int c = 0; c < 3; ++c) hist[c] = std::max(hist[c], 0.0f) * (1.0f - alpha) + cur[c] * alpha;
+                }
+                for (int c = 0; c < 3; ++c) reproj[((size_t)py*W + px)*3 + c] = q_fp16(hist[c]);
+                float yCur  = cur[0]*0.2126f + cur[1]*0.7152f + cur[2]*0.0722f;
+                float yHist = hist[0]*0.2126f + hist[1]*0.7152f + hist[2]*0.0722f;
+                float dB = ((cur[2] - yCur) - (hist[2] - yHist)) * 0.538909f;
+                float dR = ((cur[0] - yCur) - (hist[0] - yHist)) * 0.635001f;
+                float* fp = &feat[((size_t)py*W + px)*8];
+                fp[0] = q_fp16(yCur*2 - 1); fp[1] = q_fp16(yHist*2 - 1); fp[2] = q_fp16(sqrtf(dR*dR + 1e-6f + dB*dB));
+                for (int r = 0; r < 4; ++r) fp[3 + r] = q_fp16(rec[r]*2 - 1);
+                fp[7] = 0.0f;
+            }
+            CalTensor t0(hW, hH, 16);
+            for (int hy = 0; hy < hH; ++hy) for (int hx = 0; hx < hW; ++hx) {
+                float v[32];
+                memcpy(v+0,  &feat[((size_t)(hy*2+0)*W + hx*2+0)*8], 32);
+                memcpy(v+8,  &feat[((size_t)(hy*2+0)*W + hx*2+1)*8], 32);
+                memcpy(v+16, &feat[((size_t)(hy*2+1)*W + hx*2+0)*8], 32);
+                memcpy(v+24, &feat[((size_t)(hy*2+1)*W + hx*2+1)*8], 32);
+                for (int oc = 0; oc < 16; ++oc) {
+                    float a = m.pre_b[oc];
+                    for (int ic = 0; ic < 32; ++ic) a += m.pre_w[oc][ic] * v[ic];
+                    t0.ptr(hx, hy)[oc] = a;
+                }
+            }
+            CalTensor t0q = t0;
+            for (float& v : t0q.d) v = q_fp8(v);
+            // Capture pass1 ReLU hidden features h1 (32 ch) for Zero-Sawtooth Flat 3-Pass FSR4- bridge!
+            CalTensor p1_s1 = cal_conv3x3(t0q, m.p1.w1); for (float& v : p1_s1.d) v = q_fp8(v);
+            CalTensor p1_h1 = cal_conv1x1(p1_s1, m.p1.w2, true); for (float& v : p1_h1.d) v = q_fp8(v);
+            CalTensor t1    = cal_conv1x1(p1_h1, m.p1.w3, false, &t0q); for (float& v : t1.d) v = q_fp8(v);
+            CalTensor t2  = runBlkFp8(t1,  m.p2);
+            CalTensor t3  = cal_dn(t2,  m.p3_dn); for (float& v : t3.d) v = q_fp8(v);
+            CalTensor t4  = runBlkFp8(t3,  m.p4);
+            CalTensor t5  = runBlkFp8(t4,  m.p5);
+            CalTensor t6  = cal_dn(t5,  m.p6_dn); for (float& v : t6.d) v = q_fp8(v);
+            CalTensor t7  = runBlkFp8(t6,  m.p7);
+            CalTensor t8  = runBlkFp8(t7,  m.p8);
+            CalTensor t9b = runBlkFp8(t8,  m.p9);
+            CalTensor t9  = cal_up(t9b, t5, m.p9_up); for (float& v : t9.d) v = q_fp8(v);
+            CalTensor t10 = runBlkFp8(t9,  m.p10);
+            CalTensor t11b= runBlkFp8(t10, m.p11);
+            CalTensor t11 = cal_up(t11b,t2, m.p11_up); for (float& v : t11.d) v = q_fp8(v);
+            CalTensor t12 = runBlkFp8(t11, m.p12);
+            for (int hy = 0; hy < hH; ++hy) for (int hx = 0; hx < hW; ++hx) {
+                const float* f00 = &feat[((size_t)(hy*2+0)*W + hx*2+0)*8];
+                const float* f10 = &feat[((size_t)(hy*2+0)*W + hx*2+1)*8];
+                const float* f01 = &feat[((size_t)(hy*2+1)*W + hx*2+0)*8];
+                const float* f11 = &feat[((size_t)(hy*2+1)*W + hx*2+1)*8];
+                float mLuma = fabsf((f00[0]-f00[1]) + (f10[0]-f10[1]) + (f01[0]-f01[1]) + (f11[0]-f11[1])) * 0.125f;
+                float mChr  = (f00[2] + f10[2] + f01[2] + f11[2]) * 0.25f;
+                float bd    = mLuma + mChr * 0.35f;
+                double wt   = (bd > 0.12f) ? 20.0 : (fr == 0 ? 1.0 : 0.15);
+                const float* x0p  = t0.ptr(hx, hy);
+                const float* x0qp = t0q.ptr(hx, hy);
+                const float* h1p  = p1_h1.ptr(hx, hy);
+                const float* p12p = t12.ptr(hx, hy);
+                double fv[33];
+                for (int c = 0; c < 16; ++c) { fv[c] = x0p[c]; fv[16 + c] = (x0p[c] > 0.0f) ? x0p[c] : 0.0; }
+                fv[32] = 1.0;
+                for (int i = 0; i < 33; ++i) {
+                    double fi = wt * fv[i];
+                    for (int j = 0; j <= i; ++j) oddA[i * 33 + j] += fi * fv[j];
+                    for (int oc = 0; oc < 16; ++oc) oddB[i * 16 + oc] += fi * p12p[oc];
+                }
+                oddW += wt;
+
+                // Flat 3-Pass FSR4- bridge: h1(32) -> (p12 - x0) with exact +1.0*x0 HDR-linear skip!
+                // Balanced weights: every pixel matters (1.0), disocclusion/flash/reset emphasized (4.0).
+                double fwt = (bd > 0.12f || fr == 0) ? 4.0 : 1.0;
+                double fh[33];
+                for (int k = 0; k < 32; ++k) fh[k] = h1p[k];
+                fh[32] = 1.0;
+                for (int i = 0; i < 33; ++i) {
+                    double fi = fwt * fh[i];
+                    for (int j = 0; j <= i; ++j) flatA[i * 33 + j] += fi * fh[j];
+                    for (int oc = 0; oc < 16; ++oc) flatB[i * 16 + oc] += fi * (double(p12p[oc]) - double(x0qp[oc]));
+                }
+                flatW += fwt;
+            }
+            CalTensor tpp = runBlkFp8(t12, m.pp);
+            CalTensor ppO = cal_conv1x1(tpp, m.pp_w4, false);
+            for (int hy = 0; hy < hH; ++hy) for (int hx = 0; hx < hW; ++hx) {
+                const float* o = ppO.ptr(hx, hy);
+                for (int sp = 0; sp < 4; ++sp) {
+                    int ox = hx * 2 + (sp & 1), oy = hy * 2 + (sp >> 1);
+                    const float* p = o + sp * 8;
+                    for (int r = 0; r < 4; ++r) recState[((size_t)oy*W + ox)*4 + r] = q_fp16(1.0f / (1.0f + expf(-p[r])));
+                    float rho = tanhf(p[4]), gx = 2.0f / (1.0f + expf(-p[5])), gy = 2.0f / (1.0f + expf(-p[6])), alpha = 1.0f / (1.0f + expf(-p[7]));
+                    float gx2 = gx*gx*K_GAUSS_C, gy2 = gy*gy*K_GAUSS_C, cxy = 2*rho*gx*gy*K_GAUSS_C;
+                    float cx = (ox + 0.5f)*invScX + (jx - 0.5f), cy = (oy + 0.5f)*invScY + (jy - 0.5f);
+                    int ix = (int)nearbyintf(cx), iy = (int)nearbyintf(cy);
+                    float sumC[3] = {0,0,0}, sumW = 0;
+                    for (int ky = -1; ky <= 1; ++ky) {
+                        int sy = std::min(std::max(iy + ky, 0), lrH - 1); float fy = ((iy + ky) - cy) * scY;
+                        for (int kx = -1; kx <= 1; ++kx) {
+                            int sx = std::min(std::max(ix + kx, 0), lrW - 1); float fx = ((ix + kx) - cx) * scX;
+                            float w = exp2f((fy*cxy + fx*gx2)*fx + fy*fy*gy2);
+                            for (int c = 0; c < 3; ++c) sumC[c] += cal_to_log(lrCol[((size_t)sy*lrW+sx)*3+c]) * w;
+                            sumW += w;
+                        }
+                    }
+                    for (int c = 0; c < 3; ++c)
+                        histColor[((size_t)oy*W + ox)*3 + c] = q_fp16(reproj[((size_t)oy*W+ox)*3+c]*alpha + (1-alpha)*(sumC[c]/sumW));
+                }
+            }
+        }
+    }
+    double ridge = std::max(0.1, oddW * 2e-5);
+    for (int i = 0; i < 33; ++i) {
+        for (int j = i + 1; j < 33; ++j) oddA[i * 33 + j] = oddA[j * 33 + i];
+        oddA[i * 33 + i] += ridge;
+    }
+    if (solveSpdSmall(33, 16, oddA, oddB)) {
+        for (int oc = 0; oc < 16; ++oc) {
+            for (int ic = 0; ic < 32; ++ic) nm.odd_pw_w[oc][ic] = (float)oddB[ic * 16 + oc];
+            nm.odd_pw_b[oc] = (float)oddB[32 * 16 + oc];
+        }
+    }
+
+    // Solve & quantize Flat 3-Pass FSR4- W3_flat (h1[32] -> p12 - x0, + exact x0 skip, quantized to s_p12!)
+    double fRidge = std::max(1.0, flatW * 2.5e-4);
+    for (int i = 0; i < 33; ++i) {
+        for (int j = i + 1; j < 33; ++j) flatA[i * 33 + j] = flatA[j * 33 + i];
+        flatA[i * 33 + i] += (i < 32) ? fRidge : 1e-6;
+    }
+    nm.p1_flat = nm.p1;
+    if (solveSpdSmall(33, 16, flatA, flatB)) {
+        ConvWeights w3Flat = m.p1.w3;
+        for (int oc = 0; oc < 16; ++oc) {
+            for (int ic = 0; ic < 32; ++ic) w3Flat.w[(size_t)oc * 32 + ic] = (float)flatB[ic * 16 + oc];
+            w3Flat.b[oc] = (float)flatB[32 * 16 + oc];
+        }
+        nm.p1_flat.w3 = quantizeConv(w3Flat, nm.s_p1_h, true, &nm.s_p12, false, &nm.s_pre);
+    }
 }
 
 // ============================================================================
@@ -979,16 +1266,18 @@ static inline bool writeTextFile(const std::string& path, const std::string& txt
 // ============================================================================
 // 5. PASS 0: PREPASS (Wave64 + 4 KB LDS + FP8 Model's FP16 pre_w & Per-Channel inv_s_pre)
 // ============================================================================
-static inline bool generatePrepassHLSL(const NoExcuseModel& nm, const std::string& templatePath, const std::string& outPath) {
+static inline bool generatePrepassHLSL(const NoExcuseModel& nm, const std::string& templatePath, const std::string& outPath, bool halfWidth = false) {
     // Reads release_pkg/shaders/prepass_opt.hlsl and replaces the final InitializerBuffer + * 64.0f block
     // with our FP8 model's exact FP16 weights, FP32 biases, and per-channel inv_s_pre!
+    // When halfWidth=true (FSR4- Flat Half-Width Full 12-Pass U-Net), performs a Wave64 register-shuffle 2x1 AvgPool
+    // and stores (hwW2, H2) into ScratchBuffer[0..7] for all 12 downstream U-Net passes!
     std::ifstream in(templatePath);
     if (!in) return false;
     std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 
     // Build constant arrays for PRE_W[64] (exact raw FP16 pairs), PRE_B[4], INV_S_PRE[4]
     std::ostringstream hdr;
-    hdr << "// NoExcuse-SR FP8-Derived Prepass (Per-Channel Symmetric INT8 Output)\n";
+    hdr << "// NoExcuse-SR FP8-Derived Prepass" << (halfWidth ? " [FSR4- HALF-WIDTH 2x1 AVGPOOL]\n" : " (Per-Channel Symmetric INT8 Output)\n");
     std::vector<uint32_t> preU4(64 * 4);
     memcpy(preU4.data(), nm.pre_raw, 1024);
     emitConstU4Array(hdr, "NE_PRE_W", preU4);
@@ -1001,12 +1290,11 @@ static inline bool generatePrepassHLSL(const NoExcuseModel& nm, const std::strin
     if (insPos == std::string::npos) return false;
     src.insert(insPos, hdr.str());
 
-    // Replace bias/weight loads and * 64.0f quantize block
-    size_t bStart = src.find("float4 bias0 = asfloat(InitializerBuffer.Load4(1024u));");
-    size_t bEnd   = src.find("uint outX    = (gid.x << 3u) | qx;");
-    if (bStart == std::string::npos || bEnd == std::string::npos || bEnd <= bStart) return false;
-
-    std::string repl = R"HLSL(float4 bias0 = NE_PRE_B[0];
+    if (!halfWidth) {
+        size_t bStart = src.find("float4 bias0 = asfloat(InitializerBuffer.Load4(1024u));");
+        size_t bEnd   = src.find("uint outX    = (gid.x << 3u) | qx;");
+        if (bStart == std::string::npos || bEnd == std::string::npos || bEnd <= bStart) return false;
+        std::string repl = R"HLSL(float4 bias0 = NE_PRE_B[0];
         float4 bias1 = NE_PRE_B[1];
         float4 bias2 = NE_PRE_B[2];
         float4 bias3 = NE_PRE_B[3];
@@ -1050,16 +1338,106 @@ static inline bool generatePrepassHLSL(const NoExcuseModel& nm, const std::strin
         packed.w = uint(pack_clamp_s8(int4(round((float4(acc[12], acc[13], acc[14], acc[15]) + bias3) * NE_INV_S_PRE[3]))));
 
         )HLSL";
-    src.replace(bStart, bEnd - bStart, repl);
+        src.replace(bStart, bEnd - bStart, repl);
+        return writeTextFile(outPath, src);
+    }
+
+    size_t hwStart = src.find("if (gtid < 64u)");
+    size_t hwEnd   = src.find("#ifdef TURBO_ODD_WARP", hwStart);
+    if (hwEnd != std::string::npos) {
+        hwEnd = src.find("#endif", hwEnd);
+        if (hwEnd != std::string::npos) hwEnd += 6;
+    }
+    if (hwStart == std::string::npos || hwEnd == std::string::npos || hwEnd <= hwStart) return false;
+    std::string hwRepl = R"HLSL(if (gtid < 32u)
+    {
+        uint qx2   = (gtid & 3u) << 1u;
+        uint qy    = gtid >> 2u;
+        uint halfW = width >> 1u;
+        uint halfH = height >> 1u;
+        uint outX  = (gid.x << 3u) | qx2;
+        uint outY0 = (gid.y << 3u) | qy;
+        if ((gid.x | gid.y | gtid) == 0u) {
+            ScratchBuffer.Store2(0u, uint2((halfW + 1u) >> 1u, halfH));
+        }
+        if (outX >= halfW || outY0 >= halfH)
+            return;
+
+        uint q0Idx = gtid << 1u;
+        uint q1Idx = q0Idx | 1u;
+        bool peerV = ((outX | 1u) < halfW);
+
+        uint4 p00 = sF[0][q0Idx], p10 = sF[1][q0Idx], p01 = sF[2][q0Idx], p11 = sF[3][q0Idx];
+        half2 a0 = UnpackHalf2(p00.x), a1 = UnpackHalf2(p00.y), a2 = UnpackHalf2(p00.z), a3 = UnpackHalf2(p00.w);
+        half2 b0 = UnpackHalf2(p10.x), b1 = UnpackHalf2(p10.y), b2 = UnpackHalf2(p10.z), b3 = UnpackHalf2(p10.w);
+        half2 c0 = UnpackHalf2(p01.x), c1 = UnpackHalf2(p01.y), c2 = UnpackHalf2(p01.z), c3 = UnpackHalf2(p01.w);
+        half2 d0 = UnpackHalf2(p11.x), d1 = UnpackHalf2(p11.y), d2 = UnpackHalf2(p11.z), d3 = UnpackHalf2(p11.w);
+
+        if (peerV)
+        {
+            uint4 r00 = sF[0][q1Idx], r10 = sF[1][q1Idx], r01 = sF[2][q1Idx], r11 = sF[3][q1Idx];
+            a0 = (a0 + UnpackHalf2(r00.x)) * half(0.5h); a1 = (a1 + UnpackHalf2(r00.y)) * half(0.5h);
+            a2 = (a2 + UnpackHalf2(r00.z)) * half(0.5h); a3 = (a3 + UnpackHalf2(r00.w)) * half(0.5h);
+            b0 = (b0 + UnpackHalf2(r10.x)) * half(0.5h); b1 = (b1 + UnpackHalf2(r10.y)) * half(0.5h);
+            b2 = (b2 + UnpackHalf2(r10.z)) * half(0.5h); b3 = (b3 + UnpackHalf2(r10.w)) * half(0.5h);
+            c0 = (c0 + UnpackHalf2(r01.x)) * half(0.5h); c1 = (c1 + UnpackHalf2(r01.y)) * half(0.5h);
+            c2 = (c2 + UnpackHalf2(r01.z)) * half(0.5h); c3 = (c3 + UnpackHalf2(r01.w)) * half(0.5h);
+            d0 = (d0 + UnpackHalf2(r11.x)) * half(0.5h); d1 = (d1 + UnpackHalf2(r11.y)) * half(0.5h);
+            d2 = (d2 + UnpackHalf2(r11.z)) * half(0.5h); d3 = (d3 + UnpackHalf2(r11.w)) * half(0.5h);
+        }
+
+        float acc[16];
+        [unroll]
+        for (uint oc = 0u; oc < 16u; ++oc)
+        {
+            uint4 w00 = NE_PRE_W[oc * 2u + 0u];
+            uint4 w10 = NE_PRE_W[oc * 2u + 1u];
+            uint4 w01 = NE_PRE_W[32u + oc * 2u + 0u];
+            uint4 w11 = NE_PRE_W[32u + oc * 2u + 1u];
+
+            float s00 = dot2add(UnpackHalf2(w00.x), a0, 0.0f);
+            s00 = dot2add(UnpackHalf2(w00.y), a1, s00);
+            s00 = dot2add(UnpackHalf2(w00.z), a2, s00);
+            s00 = dot2add(UnpackHalf2(w00.w), a3, s00);
+
+            float s10 = dot2add(UnpackHalf2(w10.x), b0, 0.0f);
+            s10 = dot2add(UnpackHalf2(w10.y), b1, s10);
+            s10 = dot2add(UnpackHalf2(w10.z), b2, s10);
+            s10 = dot2add(UnpackHalf2(w10.w), b3, s10);
+
+            float s01 = dot2add(UnpackHalf2(w01.x), c0, 0.0f);
+            s01 = dot2add(UnpackHalf2(w01.y), c1, s01);
+            s01 = dot2add(UnpackHalf2(w01.z), c2, s01);
+            s01 = dot2add(UnpackHalf2(w01.w), c3, s01);
+
+            float s11 = dot2add(UnpackHalf2(w11.x), d0, 0.0f);
+            s11 = dot2add(UnpackHalf2(w11.y), d1, s11);
+            s11 = dot2add(UnpackHalf2(w11.z), d2, s11);
+            s11 = dot2add(UnpackHalf2(w11.w), d3, s11);
+
+            acc[oc] = (s00 + s10) + (s01 + s11);
+        }
+
+        uint4 packed;
+        packed.x = uint(pack_clamp_s8(int4(round((float4(acc[0],  acc[1],  acc[2],  acc[3])  + NE_PRE_B[0]) * NE_INV_S_PRE[0]))));
+        packed.y = uint(pack_clamp_s8(int4(round((float4(acc[4],  acc[5],  acc[6],  acc[7])  + NE_PRE_B[1]) * NE_INV_S_PRE[1]))));
+        packed.z = uint(pack_clamp_s8(int4(round((float4(acc[8],  acc[9],  acc[10], acc[11]) + NE_PRE_B[2]) * NE_INV_S_PRE[2]))));
+        packed.w = uint(pack_clamp_s8(int4(round((float4(acc[12], acc[13], acc[14], acc[15]) + NE_PRE_B[3]) * NE_INV_S_PRE[3]))));
+
+        uint hwX     = outX >> 1u;
+        uint outAddr = (outY0 + 1u) * STRIDE16 + (hwX << 4u) + 16u;
+        ScratchBuffer.Store4(outAddr, packed);)HLSL";
+    src.replace(hwStart, hwEnd - hwStart, hwRepl);
     return writeTextFile(outPath, src);
 }
 
 // ============================================================================
 // 6. PASS 1, 2, 12 (16->32->16 Wave64 Direct-Load Zero-Alloca Inline-Literal)
 // ============================================================================
-static inline bool generatePass16HLSL(const QuantBlock& qb, const PassLayout& pl, const std::string& outPath) {
+static inline bool generatePass16HLSL(const QuantBlock& qb, const PassLayout& pl, const std::string& outPath, bool safeBounds = false, uint32_t outBaseOverride = 0xFFFFFFFFu) {
+    uint32_t effOutBase = (outBaseOverride != 0xFFFFFFFFu) ? outBaseOverride : pl.outBase0;
     std::ostringstream os;
-    os << "// NoExcuse-SR Wave64 FP8-Derived 16ch ResBlock (Direct-Load): " << pl.entryName << "\n";
+    os << "// NoExcuse-SR Wave64 FP8-Derived 16ch ResBlock (Direct-Load" << (safeBounds ? ", SafeBounds-Flat" : "") << "): " << pl.entryName << "\n";
     os << "cbuffer CsTensorSizes : register(b0) { uint4 tensorSizes[17]; };\n";
     os << "RWByteAddressBuffer ScratchBuffer : register(u13);\n\n";
     os << R"HLSL(int Dot16(uint4 v, uint4 w, int acc) {
@@ -1083,7 +1461,11 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
 
     os << "    const uint x = gid.x * 64u + gtid, y = gid.y;\n";
     os << "    if (x > " << pl.maxX << "u || y > " << pl.maxY << "u) return;\n";
-    os << "    const uint2 dim = tensorSizes[" << pl.cbIdx << "].xy;\n";
+    if (safeBounds) {
+        os << "    const uint2 dim = ScratchBuffer.Load2(0u);\n";
+    } else {
+        os << "    const uint2 dim = tensorSizes[" << pl.cbIdx << "].xy;\n";
+    }
     os << "    if (x >= dim.x || y >= dim.y) return;\n\n";
     os << "    int4 a0 = int4(0,0,0,0), a1 = int4(0,0,0,0), a2 = int4(0,0,0,0), a3 = int4(0,0,0,0);\n";
     os << "    uint4 skip0 = uint4(0,0,0,0);\n";
@@ -1094,7 +1476,13 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
     for (int dy = 0; dy < 3; ++dy) {
         for (int dx = 0; dx < 3; ++dx) {
             int t = dy * 3 + dx;
-            os << "    {\n        uint4 v = ScratchBuffer.Load4(base0 + " << (dy * pl.rowStride + dx * 16u) << "u);\n";
+            if (safeBounds && !(dy == 1 && dx == 1)) {
+                os << "    {\n        uint4 v = uint4(0u, 0u, 0u, 0u);\n";
+                os << "        if (uint(int(x) + " << (dx - 1) << ") < dim.x && uint(int(y) + " << (dy - 1) << ") < dim.y)\n";
+                os << "            v = ScratchBuffer.Load4(base0 + " << (dy * pl.rowStride + dx * 16u) << "u);\n";
+            } else {
+                os << "    {\n        uint4 v = ScratchBuffer.Load4(base0 + " << (dy * pl.rowStride + dx * 16u) << "u);\n";
+            }
             if (dy == 1 && dx == 1) os << "        skip0 = v;\n";
             for (int og = 0; og < 4; ++og) {
                 const char* an = (og == 0) ? "a0" : (og == 1) ? "a1" : (og == 2) ? "a2" : "a3";
@@ -1143,7 +1531,7 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
            << f4Lit(qb.w3.ks[b], qb.w3.ks[b+1], qb.w3.ks[b+2], qb.w3.ks[b+3]) << ");\n";
     }
     os << "    }\n";
-    os << "    ScratchBuffer.Store4(" << pl.outBase0 << "u + (y + 1u) * " << pl.rowStride << "u + (x + 1u) * 16u, outV);\n";
+    os << "    ScratchBuffer.Store4(" << effOutBase << "u + (y + 1u) * " << pl.rowStride << "u + (x + 1u) * 16u, outV);\n";
     os << "}\n";
     return writeTextFile(outPath, os.str());
 }
@@ -1151,13 +1539,13 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
 // ============================================================================
 // 7. PASS 3 (2x2 Stride-2 Downsample 16->32, Wave64 Zero-Alloca Inline-Literal)
 // ============================================================================
-static inline bool generatePass3HLSL(const QuantConv& qc, bool is1080p, const std::string& outPath) {
+static inline bool generatePass3HLSL(const QuantConv& qc, bool is1080p, const std::string& outPath, bool halfWidth = false) {
     uint32_t maxX = is1080p ? 479u : 959u, maxY = is1080p ? 269u : 539u;
     uint32_t s16 = is1080p ? 15392u : 30752u, s32 = is1080p ? 7712u : 15392u;
     uint32_t bOut0 = is1080p ? 8342464u : 33273664u, bOut1 = is1080p ? 10440128u : 41616128u;
 
     std::ostringstream os;
-    os << "// NoExcuse-SR Wave64 FP8-Derived pass3 (16->32 2x2 downsample, bucket=" << (is1080p ? "A" : "B") << ")\n";
+    os << "// NoExcuse-SR Wave64 FP8-Derived pass3 (16->32 2x2 downsample, bucket=" << (is1080p ? "A" : "B") << (halfWidth ? ", HW" : "") << ")\n";
     os << "RWByteAddressBuffer ScratchBuffer : register(u13);\n\n";
     os << R"HLSL(int Dot16(uint4 v, uint4 w, int acc) {
     acc = dot4add_i8packed(v.x, w.x, acc);
@@ -1178,8 +1566,19 @@ void fsr4_model_v07_fp8_no_scale_pass3(uint3 gid : SV_GroupID, uint gtid : SV_Gr
     os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
     os << "    const uint r0 = (y * 2u + 1u) * " << s16 << "u + (x * 2u + 1u) * 16u;\n";
     os << "    const uint r1 = r0 + " << s16 << "u;\n";
-    os << "    const uint4 t00 = ScratchBuffer.Load4(r0), t01 = ScratchBuffer.Load4(r0 + 16u);\n";
-    os << "    const uint4 t10 = ScratchBuffer.Load4(r1), t11 = ScratchBuffer.Load4(r1 + 16u);\n";
+    if (halfWidth) {
+        os << "    const uint2 inDim = ScratchBuffer.Load2(0u);\n";
+        os << "    const uint2 outDim = (inDim + 1u) >> 1u;\n";
+        os << "    if (x >= outDim.x || y >= outDim.y) return;\n";
+        os << "    const bool okX1 = (x * 2u + 1u) < inDim.x, okY1 = (y * 2u + 1u) < inDim.y;\n";
+        os << "    const uint4 t00 = ScratchBuffer.Load4(r0);\n";
+        os << "    const uint4 t01 = okX1 ? ScratchBuffer.Load4(r0 + 16u) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t10 = okY1 ? ScratchBuffer.Load4(r1) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t11 = (okX1 && okY1) ? ScratchBuffer.Load4(r1 + 16u) : uint4(0u,0u,0u,0u);\n";
+    } else {
+        os << "    const uint4 t00 = ScratchBuffer.Load4(r0), t01 = ScratchBuffer.Load4(r0 + 16u);\n";
+        os << "    const uint4 t10 = ScratchBuffer.Load4(r1), t11 = ScratchBuffer.Load4(r1 + 16u);\n";
+    }
 
     const char* comp[4] = {".x",".y",".z",".w"};
     for (int pl = 0; pl < 2; ++pl) {
@@ -1212,9 +1611,9 @@ void fsr4_model_v07_fp8_no_scale_pass3(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 // ============================================================================
 // 8. PASS 4, 5, 10 (32->64->32 Wave64 Direct-Load Zero-Alloca Inline-Literal)
 // ============================================================================
-static inline bool generatePass32HLSL(const QuantBlock& qb, const PassLayout& pl, const std::string& outPath) {
+static inline bool generatePass32HLSL(const QuantBlock& qb, const PassLayout& pl, const std::string& outPath, bool halfWidth = false) {
     std::ostringstream os;
-    os << "// NoExcuse-SR Wave64 FP8-Derived 32ch Split-Conv ResBlock (Direct-Load): " << pl.entryName << "\n";
+    os << "// NoExcuse-SR Wave64 FP8-Derived 32ch Split-Conv ResBlock (Direct-Load" << (halfWidth ? ", HW" : "") << "): " << pl.entryName << "\n";
     os << "cbuffer CsTensorSizes : register(b0) { uint4 tensorSizes[17]; };\n";
     os << "RWByteAddressBuffer ScratchBuffer : register(u13);\n\n";
     os << R"HLSL(int Dot16(uint4 v, uint4 w, int acc) {
@@ -1238,7 +1637,11 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
 
     os << "    const uint x = gid.x * 64u + gtid, y = gid.y;\n";
     os << "    if (x > " << pl.maxX << "u || y > " << pl.maxY << "u) return;\n";
-    os << "    const uint2 dim = tensorSizes[" << pl.cbIdx << "].xy;\n";
+    if (halfWidth) {
+        os << "    const uint2 dim = (ScratchBuffer.Load2(0u) + 1u) >> 1u;\n";
+    } else {
+        os << "    const uint2 dim = tensorSizes[" << pl.cbIdx << "].xy;\n";
+    }
     os << "    if (x >= dim.x || y >= dim.y) return;\n\n";
     os << "    int4 a0 = int4(0,0,0,0), a1 = int4(0,0,0,0), a2 = int4(0,0,0,0), a3 = int4(0,0,0,0);\n";
     os << "    uint4 skip0 = uint4(0,0,0,0);\n";
@@ -1249,7 +1652,13 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
     for (int dy = 0; dy < 3; ++dy) {
         for (int dx = 0; dx < 3; ++dx) {
             int t = dy * 3 + dx;
-            os << "    {\n        uint4 v = ScratchBuffer.Load4(base0 + " << (dy * pl.rowStride + dx * 16u) << "u);\n";
+            if (halfWidth && !(dy == 1 && dx == 1)) {
+                os << "    {\n        uint4 v = uint4(0u, 0u, 0u, 0u);\n";
+                os << "        if (uint(int(x) + " << (dx - 1) << ") < dim.x && uint(int(y) + " << (dy - 1) << ") < dim.y)\n";
+                os << "            v = ScratchBuffer.Load4(base0 + " << (dy * pl.rowStride + dx * 16u) << "u);\n";
+            } else {
+                os << "    {\n        uint4 v = ScratchBuffer.Load4(base0 + " << (dy * pl.rowStride + dx * 16u) << "u);\n";
+            }
             if (dy == 1 && dx == 1) os << "        skip0 = v;\n";
             for (int og = 0; og < 4; ++og) {
                 const char* an = (og == 0) ? "a0" : (og == 1) ? "a1" : (og == 2) ? "a2" : "a3";
@@ -1434,7 +1843,7 @@ void fsr4_model_v07_fp8_no_scale_pass6(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 // ============================================================================
 // 9B. PASS 6 RDNA 2 (2x2 Stride-2 Downsample 32->64, Wave64 Zero-Alloca DP4A, Zero WMMA)
 // ============================================================================
-static inline bool generatePass6RDNA2HLSL(const QuantConv& qc, bool is1080p, const std::string& outPath) {
+static inline bool generatePass6RDNA2HLSL(const QuantConv& qc, bool is1080p, const std::string& outPath, bool halfWidth = false) {
     uint32_t maxX = is1080p ? 239u : 479u, maxY = is1080p ? 134u : 269u;
     uint32_t s32 = is1080p ? 7712u : 15392u, s64 = is1080p ? 3872u : 7712u;
     uint32_t bIn0 = is1080p ? 8342464u : 33273664u, bIn1 = is1080p ? 10440128u : 41616128u;
@@ -1490,14 +1899,29 @@ void fsr4_model_v07_fp8_no_scale_pass6(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 )HLSL";
     os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
     os << "    const uint r0 = (y * 2u + 1u) * " << s32 << "u + (x * 2u + 1u) * 16u, r1 = r0 + " << s32 << "u;\n";
-    os << "    const uint4 t0 = ScratchBuffer.Load4(" << bIn0 << "u + r0);\n";
-    os << "    const uint4 t1 = ScratchBuffer.Load4(" << bIn1 << "u + r0);\n";
-    os << "    const uint4 t2 = ScratchBuffer.Load4(" << bIn0 << "u + r0 + 16u);\n";
-    os << "    const uint4 t3 = ScratchBuffer.Load4(" << bIn1 << "u + r0 + 16u);\n";
-    os << "    const uint4 t4 = ScratchBuffer.Load4(" << bIn0 << "u + r1);\n";
-    os << "    const uint4 t5 = ScratchBuffer.Load4(" << bIn1 << "u + r1);\n";
-    os << "    const uint4 t6 = ScratchBuffer.Load4(" << bIn0 << "u + r1 + 16u);\n";
-    os << "    const uint4 t7 = ScratchBuffer.Load4(" << bIn1 << "u + r1 + 16u);\n";
+    if (halfWidth) {
+        os << "    const uint2 inDim = (ScratchBuffer.Load2(0u) + 1u) >> 1u;\n";
+        os << "    const uint2 outDim = (inDim + 1u) >> 1u;\n";
+        os << "    if (x >= outDim.x || y >= outDim.y) return;\n";
+        os << "    const bool okX1 = (x * 2u + 1u) < inDim.x, okY1 = (y * 2u + 1u) < inDim.y;\n";
+        os << "    const uint4 t0 = ScratchBuffer.Load4(" << bIn0 << "u + r0);\n";
+        os << "    const uint4 t1 = ScratchBuffer.Load4(" << bIn1 << "u + r0);\n";
+        os << "    const uint4 t2 = okX1 ? ScratchBuffer.Load4(" << bIn0 << "u + r0 + 16u) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t3 = okX1 ? ScratchBuffer.Load4(" << bIn1 << "u + r0 + 16u) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t4 = okY1 ? ScratchBuffer.Load4(" << bIn0 << "u + r1) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t5 = okY1 ? ScratchBuffer.Load4(" << bIn1 << "u + r1) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t6 = (okX1 && okY1) ? ScratchBuffer.Load4(" << bIn0 << "u + r1 + 16u) : uint4(0u,0u,0u,0u);\n";
+        os << "    const uint4 t7 = (okX1 && okY1) ? ScratchBuffer.Load4(" << bIn1 << "u + r1 + 16u) : uint4(0u,0u,0u,0u);\n";
+    } else {
+        os << "    const uint4 t0 = ScratchBuffer.Load4(" << bIn0 << "u + r0);\n";
+        os << "    const uint4 t1 = ScratchBuffer.Load4(" << bIn1 << "u + r0);\n";
+        os << "    const uint4 t2 = ScratchBuffer.Load4(" << bIn0 << "u + r0 + 16u);\n";
+        os << "    const uint4 t3 = ScratchBuffer.Load4(" << bIn1 << "u + r0 + 16u);\n";
+        os << "    const uint4 t4 = ScratchBuffer.Load4(" << bIn0 << "u + r1);\n";
+        os << "    const uint4 t5 = ScratchBuffer.Load4(" << bIn1 << "u + r1);\n";
+        os << "    const uint4 t6 = ScratchBuffer.Load4(" << bIn0 << "u + r1 + 16u);\n";
+        os << "    const uint4 t7 = ScratchBuffer.Load4(" << bIn1 << "u + r1 + 16u);\n";
+    }
     os << "    const uint outRel = (y + 1u) * " << s64 << "u + (x + 1u) * 16u;\n";
     os << "    ScratchBuffer.Store4(" << (bOut + 0u * pl64) << "u + outRel, Conv128to16P6(t0,t1,t2,t3,t4,t5,t6,t7, 0u,   0u));\n";
     os << "    ScratchBuffer.Store4(" << (bOut + 1u * pl64) << "u + outRel, Conv128to16P6(t0,t1,t2,t3,t4,t5,t6,t7, 128u, 4u));\n";
@@ -1510,7 +1934,7 @@ void fsr4_model_v07_fp8_no_scale_pass6(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 // ============================================================================
 // 10. PASS 7 & PASS 8 (64->128->64 Wave64 Direct-Load Zero-Alloca dot4)
 // ============================================================================
-static inline bool generatePass64HLSL(const QuantBlock& qb, const char* entryName, bool isPass8, bool is1080p, const std::string& outPath) {
+static inline bool generatePass64HLSL(const QuantBlock& qb, const char* entryName, bool isPass8, bool is1080p, const std::string& outPath, bool halfWidth = false) {
     uint32_t maxX = is1080p ? 239u : 479u, maxY = is1080p ? 134u : 269u;
     uint32_t s64 = is1080p ? 3872u : 7712u, pl64 = is1080p ? 530464u : 2097664u;
     uint32_t baseA = is1080p ? 12537792u : 49958592u;
@@ -1541,12 +1965,12 @@ static inline bool generatePass64HLSL(const QuantBlock& qb, const char* entryNam
     emitConstF4Array(os, "K3", qb.w3.k); emitConstF4Array(os, "D3", qb.w3.d); emitConstF4Array(os, "KS", qb.w3.ks);
 
     os << R"HLSL(
-int Dot16(uint4 v, uint4 w, int acc) {
-    acc = dot4add_i8packed(v.x, w.x, acc);
-    acc = dot4add_i8packed(v.y, w.y, acc);
-    acc = dot4add_i8packed(v.z, w.z, acc);
-    acc = dot4add_i8packed(v.w, w.w, acc);
-    return acc;
+int4 Dot16x4(uint4 v, uint4 w0, uint4 w1, uint4 w2, uint4 w3, int4 a) {
+    a.x = dot4add_i8packed(v.x, w0.x, a.x); a.y = dot4add_i8packed(v.x, w1.x, a.y); a.z = dot4add_i8packed(v.x, w2.x, a.z); a.w = dot4add_i8packed(v.x, w3.x, a.w);
+    a.x = dot4add_i8packed(v.y, w0.y, a.x); a.y = dot4add_i8packed(v.y, w1.y, a.y); a.z = dot4add_i8packed(v.y, w2.y, a.z); a.w = dot4add_i8packed(v.y, w3.y, a.w);
+    a.x = dot4add_i8packed(v.z, w0.z, a.x); a.y = dot4add_i8packed(v.z, w1.z, a.y); a.z = dot4add_i8packed(v.z, w2.z, a.z); a.w = dot4add_i8packed(v.z, w3.z, a.w);
+    a.x = dot4add_i8packed(v.w, w0.w, a.x); a.y = dot4add_i8packed(v.w, w1.w, a.y); a.z = dot4add_i8packed(v.w, w2.w, a.z); a.w = dot4add_i8packed(v.w, w3.w, a.w);
+    return a;
 }
 uint PackF4(int4 a, float4 k, float4 d) {
     return uint(pack_clamp_s8(int4(round(float4(a) * k + d))));
@@ -1556,17 +1980,16 @@ uint PackResF4(uint skipPk, int4 a, float4 k, float4 d, float4 ks) {
     return uint(pack_clamp_s8(int4(round(float4(a) * k + float4(s) * ks + d))));
 }
 void AccTap16(uint4 v, uint wb, inout int4 a0, inout int4 a1, inout int4 a2, inout int4 a3) {
-    a0.x = Dot16(v, W1[wb+0u],  a0.x); a0.y = Dot16(v, W1[wb+1u],  a0.y); a0.z = Dot16(v, W1[wb+2u],  a0.z); a0.w = Dot16(v, W1[wb+3u],  a0.w);
-    a1.x = Dot16(v, W1[wb+4u],  a1.x); a1.y = Dot16(v, W1[wb+5u],  a1.y); a1.z = Dot16(v, W1[wb+6u],  a1.z); a1.w = Dot16(v, W1[wb+7u],  a1.w);
-    a2.x = Dot16(v, W1[wb+8u],  a2.x); a2.y = Dot16(v, W1[wb+9u],  a2.y); a2.z = Dot16(v, W1[wb+10u], a2.z); a2.w = Dot16(v, W1[wb+11u], a2.w);
-    a3.x = Dot16(v, W1[wb+12u], a3.x); a3.y = Dot16(v, W1[wb+13u], a3.y); a3.z = Dot16(v, W1[wb+14u], a3.z); a3.w = Dot16(v, W1[wb+15u], a3.w);
+    a0 = Dot16x4(v, W1[wb+0u],  W1[wb+1u],  W1[wb+2u],  W1[wb+3u],  a0);
+    a1 = Dot16x4(v, W1[wb+4u],  W1[wb+5u],  W1[wb+6u],  W1[wb+7u],  a1);
+    a2 = Dot16x4(v, W1[wb+8u],  W1[wb+9u],  W1[wb+10u], W1[wb+11u], a2);
+    a3 = Dot16x4(v, W1[wb+12u], W1[wb+13u], W1[wb+14u], W1[wb+15u], a3);
 }
 uint Conv64to4W2(uint4 v0, uint4 v1, uint4 v2, uint4 v3, uint wb, uint kb) {
-    int4 a;
-    a.x = Dot16(v3, W2[wb+3u],  Dot16(v2, W2[wb+2u],  Dot16(v1, W2[wb+1u],  Dot16(v0, W2[wb+0u],  0))));
-    a.y = Dot16(v3, W2[wb+7u],  Dot16(v2, W2[wb+6u],  Dot16(v1, W2[wb+5u],  Dot16(v0, W2[wb+4u],  0))));
-    a.z = Dot16(v3, W2[wb+11u], Dot16(v2, W2[wb+10u], Dot16(v1, W2[wb+9u],  Dot16(v0, W2[wb+8u],  0))));
-    a.w = Dot16(v3, W2[wb+15u], Dot16(v2, W2[wb+14u], Dot16(v1, W2[wb+13u], Dot16(v0, W2[wb+12u], 0))));
+    int4 a = Dot16x4(v0, W2[wb+0u], W2[wb+4u], W2[wb+8u],  W2[wb+12u], int4(0,0,0,0));
+    a = Dot16x4(v1, W2[wb+1u], W2[wb+5u], W2[wb+9u],  W2[wb+13u], a);
+    a = Dot16x4(v2, W2[wb+2u], W2[wb+6u], W2[wb+10u], W2[wb+14u], a);
+    a = Dot16x4(v3, W2[wb+3u], W2[wb+7u], W2[wb+11u], W2[wb+15u], a);
     return PackF4(a, K2[kb], D2[kb]);
 }
 uint4 Conv64to16W2(uint4 v0, uint4 v1, uint4 v2, uint4 v3, uint wb, uint kb) {
@@ -1577,15 +2000,14 @@ uint4 Conv64to16W2(uint4 v0, uint4 v1, uint4 v2, uint4 v3, uint wb, uint kb) {
         Conv64to4W2(v0, v1, v2, v3, wb + 48u, kb + 3u));
 }
 uint Conv128to4W3(uint4 h0, uint4 h1, uint4 h2, uint4 h3, uint4 h4, uint4 h5, uint4 h6, uint4 h7, uint wb, uint kb, uint sk) {
-    int4 a;
-    a.x = Dot16(h7, W3[wb+7u],  Dot16(h6, W3[wb+6u],  Dot16(h5, W3[wb+5u],  Dot16(h4, W3[wb+4u],
-          Dot16(h3, W3[wb+3u],  Dot16(h2, W3[wb+2u],  Dot16(h1, W3[wb+1u],  Dot16(h0, W3[wb+0u],  0))))))));
-    a.y = Dot16(h7, W3[wb+15u], Dot16(h6, W3[wb+14u], Dot16(h5, W3[wb+13u], Dot16(h4, W3[wb+12u],
-          Dot16(h3, W3[wb+11u], Dot16(h2, W3[wb+10u], Dot16(h1, W3[wb+9u],  Dot16(h0, W3[wb+8u],  0))))))));
-    a.z = Dot16(h7, W3[wb+23u], Dot16(h6, W3[wb+22u], Dot16(h5, W3[wb+21u], Dot16(h4, W3[wb+20u],
-          Dot16(h3, W3[wb+19u], Dot16(h2, W3[wb+18u], Dot16(h1, W3[wb+17u], Dot16(h0, W3[wb+16u], 0))))))));
-    a.w = Dot16(h7, W3[wb+31u], Dot16(h6, W3[wb+30u], Dot16(h5, W3[wb+29u], Dot16(h4, W3[wb+28u],
-          Dot16(h3, W3[wb+27u], Dot16(h2, W3[wb+26u], Dot16(h1, W3[wb+25u], Dot16(h0, W3[wb+24u], 0))))))));
+    int4 a = Dot16x4(h0, W3[wb+0u], W3[wb+8u],  W3[wb+16u], W3[wb+24u], int4(0,0,0,0));
+    a = Dot16x4(h1, W3[wb+1u], W3[wb+9u],  W3[wb+17u], W3[wb+25u], a);
+    a = Dot16x4(h2, W3[wb+2u], W3[wb+10u], W3[wb+18u], W3[wb+26u], a);
+    a = Dot16x4(h3, W3[wb+3u], W3[wb+11u], W3[wb+19u], W3[wb+27u], a);
+    a = Dot16x4(h4, W3[wb+4u], W3[wb+12u], W3[wb+20u], W3[wb+28u], a);
+    a = Dot16x4(h5, W3[wb+5u], W3[wb+13u], W3[wb+21u], W3[wb+29u], a);
+    a = Dot16x4(h6, W3[wb+6u], W3[wb+14u], W3[wb+22u], W3[wb+30u], a);
+    a = Dot16x4(h7, W3[wb+7u], W3[wb+15u], W3[wb+23u], W3[wb+31u], a);
     return PackResF4(sk, a, K3[kb], D3[kb], KS[kb]);
 }
 uint4 Conv128to16W3(uint4 h0, uint4 h1, uint4 h2, uint4 h3, uint4 h4, uint4 h5, uint4 h6, uint4 h7, uint wb, uint kb, uint4 sk) {
@@ -1601,6 +2023,10 @@ uint4 Conv128to16W3(uint4 h0, uint4 h1, uint4 h2, uint4 h3, uint4 h4, uint4 h5, 
 void )HLSL" << entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {\n";
     os << "    const uint x = gid.x * 64u + gtid, y = gid.y;\n";
     os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
+    if (halfWidth) {
+        os << "    const uint2 dim = (((ScratchBuffer.Load2(0u) + 1u) >> 1u) + 1u) >> 1u;\n";
+        os << "    if (x >= dim.x || y >= dim.y) return;\n";
+    }
     os << "    const uint base0 = " << inBase << "u + y * " << s64 << "u + x * 16u;\n";
     os << "    const uint base1 = " << (inBase + pl64) << "u + y * " << s64 << "u + x * 16u;\n";
     os << "    int4 a0 = int4(0,0,0,0), a1 = int4(0,0,0,0), a2 = int4(0,0,0,0), a3 = int4(0,0,0,0);\n";
@@ -1611,8 +2037,16 @@ void )HLSL" << entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
             uint32_t off = dy * s64 + dx * 16u;
             uint32_t t = dy * 3 + dx;
             os << "    {\n";
-            os << "        uint4 v0 = ScratchBuffer.Load4(base0 + " << off << "u);\n";
-            os << "        uint4 v1 = ScratchBuffer.Load4(base1 + " << off << "u);\n";
+            if (halfWidth && !(dy == 1 && dx == 1)) {
+                os << "        uint4 v0 = uint4(0u,0u,0u,0u), v1 = uint4(0u,0u,0u,0u);\n";
+                os << "        if (uint(int(x) + " << (dx - 1) << ") < dim.x && uint(int(y) + " << (dy - 1) << ") < dim.y) {\n";
+                os << "            v0 = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+                os << "            v1 = ScratchBuffer.Load4(base1 + " << off << "u);\n";
+                os << "        }\n";
+            } else {
+                os << "        uint4 v0 = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+                os << "        uint4 v1 = ScratchBuffer.Load4(base1 + " << off << "u);\n";
+            }
             if (dy == 1 && dx == 1) os << "        skip0 = v0; skip1 = v1;\n";
             os << "        AccTap16(v0, " << (t * 16u) << "u, a0, a1, a2, a3);\n";
             os << "        AccTap16(v1, " << ((9u + t) * 16u) << "u, b0, b1, b2, b3);\n";
@@ -1643,7 +2077,7 @@ void )HLSL" << entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
 // ============================================================================
 // 11. PASS 9 (64->128->64 ResBlock + Fused 2x2 Up, Wave64 Direct-Load Zero-Alloca dot4)
 // ============================================================================
-static inline bool generatePass9HLSL(const QuantBlock& qb, const QuantConv& qup, bool is1080p, const std::string& outPath) {
+static inline bool generatePass9HLSL(const QuantBlock& qb, const QuantConv& qup, bool is1080p, const std::string& outPath, bool halfWidth = false) {
     uint32_t maxX = is1080p ? 239u : 479u, maxY = is1080p ? 134u : 269u;
     uint32_t w32 = is1080p ? 480u : 960u, h32 = is1080p ? 270u : 540u;
     uint32_t s64 = is1080p ? 3872u : 7712u, pl64 = is1080p ? 530464u : 2097664u;
@@ -1682,12 +2116,12 @@ static inline bool generatePass9HLSL(const QuantBlock& qb, const QuantConv& qup,
     emitConstF4Array(os, "KU", qup.k);   emitConstF4Array(os, "DU", qup.d);   emitConstF4Array(os, "KSU", qup.ks);
 
     os << R"HLSL(
-int Dot16(uint4 v, uint4 w, int acc) {
-    acc = dot4add_i8packed(v.x, w.x, acc);
-    acc = dot4add_i8packed(v.y, w.y, acc);
-    acc = dot4add_i8packed(v.z, w.z, acc);
-    acc = dot4add_i8packed(v.w, w.w, acc);
-    return acc;
+int4 Dot16x4(uint4 v, uint4 w0, uint4 w1, uint4 w2, uint4 w3, int4 a) {
+    a.x = dot4add_i8packed(v.x, w0.x, a.x); a.y = dot4add_i8packed(v.x, w1.x, a.y); a.z = dot4add_i8packed(v.x, w2.x, a.z); a.w = dot4add_i8packed(v.x, w3.x, a.w);
+    a.x = dot4add_i8packed(v.y, w0.y, a.x); a.y = dot4add_i8packed(v.y, w1.y, a.y); a.z = dot4add_i8packed(v.y, w2.y, a.z); a.w = dot4add_i8packed(v.y, w3.y, a.w);
+    a.x = dot4add_i8packed(v.z, w0.z, a.x); a.y = dot4add_i8packed(v.z, w1.z, a.y); a.z = dot4add_i8packed(v.z, w2.z, a.z); a.w = dot4add_i8packed(v.z, w3.z, a.w);
+    a.x = dot4add_i8packed(v.w, w0.w, a.x); a.y = dot4add_i8packed(v.w, w1.w, a.y); a.z = dot4add_i8packed(v.w, w2.w, a.z); a.w = dot4add_i8packed(v.w, w3.w, a.w);
+    return a;
 }
 uint PackF4(int4 a, float4 k, float4 d) {
     return uint(pack_clamp_s8(int4(round(float4(a) * k + d))));
@@ -1697,17 +2131,16 @@ uint PackResF4(uint skipPk, int4 a, float4 k, float4 d, float4 ks) {
     return uint(pack_clamp_s8(int4(round(float4(a) * k + float4(s) * ks + d))));
 }
 void AccTap16(uint4 v, uint wb, inout int4 a0, inout int4 a1, inout int4 a2, inout int4 a3) {
-    a0.x = Dot16(v, W1[wb+0u],  a0.x); a0.y = Dot16(v, W1[wb+1u],  a0.y); a0.z = Dot16(v, W1[wb+2u],  a0.z); a0.w = Dot16(v, W1[wb+3u],  a0.w);
-    a1.x = Dot16(v, W1[wb+4u],  a1.x); a1.y = Dot16(v, W1[wb+5u],  a1.y); a1.z = Dot16(v, W1[wb+6u],  a1.z); a1.w = Dot16(v, W1[wb+7u],  a1.w);
-    a2.x = Dot16(v, W1[wb+8u],  a2.x); a2.y = Dot16(v, W1[wb+9u],  a2.y); a2.z = Dot16(v, W1[wb+10u], a2.z); a2.w = Dot16(v, W1[wb+11u], a2.w);
-    a3.x = Dot16(v, W1[wb+12u], a3.x); a3.y = Dot16(v, W1[wb+13u], a3.y); a3.z = Dot16(v, W1[wb+14u], a3.z); a3.w = Dot16(v, W1[wb+15u], a3.w);
+    a0 = Dot16x4(v, W1[wb+0u],  W1[wb+1u],  W1[wb+2u],  W1[wb+3u],  a0);
+    a1 = Dot16x4(v, W1[wb+4u],  W1[wb+5u],  W1[wb+6u],  W1[wb+7u],  a1);
+    a2 = Dot16x4(v, W1[wb+8u],  W1[wb+9u],  W1[wb+10u], W1[wb+11u], a2);
+    a3 = Dot16x4(v, W1[wb+12u], W1[wb+13u], W1[wb+14u], W1[wb+15u], a3);
 }
 uint Conv64to4W2(uint4 v0, uint4 v1, uint4 v2, uint4 v3, uint wb, uint kb) {
-    int4 a;
-    a.x = Dot16(v3, W2[wb+3u],  Dot16(v2, W2[wb+2u],  Dot16(v1, W2[wb+1u],  Dot16(v0, W2[wb+0u],  0))));
-    a.y = Dot16(v3, W2[wb+7u],  Dot16(v2, W2[wb+6u],  Dot16(v1, W2[wb+5u],  Dot16(v0, W2[wb+4u],  0))));
-    a.z = Dot16(v3, W2[wb+11u], Dot16(v2, W2[wb+10u], Dot16(v1, W2[wb+9u],  Dot16(v0, W2[wb+8u],  0))));
-    a.w = Dot16(v3, W2[wb+15u], Dot16(v2, W2[wb+14u], Dot16(v1, W2[wb+13u], Dot16(v0, W2[wb+12u], 0))));
+    int4 a = Dot16x4(v0, W2[wb+0u], W2[wb+4u], W2[wb+8u],  W2[wb+12u], int4(0,0,0,0));
+    a = Dot16x4(v1, W2[wb+1u], W2[wb+5u], W2[wb+9u],  W2[wb+13u], a);
+    a = Dot16x4(v2, W2[wb+2u], W2[wb+6u], W2[wb+10u], W2[wb+14u], a);
+    a = Dot16x4(v3, W2[wb+3u], W2[wb+7u], W2[wb+11u], W2[wb+15u], a);
     return PackF4(a, K2[kb], D2[kb]);
 }
 uint4 Conv64to16W2(uint4 v0, uint4 v1, uint4 v2, uint4 v3, uint wb, uint kb) {
@@ -1718,15 +2151,14 @@ uint4 Conv64to16W2(uint4 v0, uint4 v1, uint4 v2, uint4 v3, uint wb, uint kb) {
         Conv64to4W2(v0, v1, v2, v3, wb + 48u, kb + 3u));
 }
 uint Conv128to4W3(uint4 h0, uint4 h1, uint4 h2, uint4 h3, uint4 h4, uint4 h5, uint4 h6, uint4 h7, uint wb, uint kb, uint sk) {
-    int4 a;
-    a.x = Dot16(h7, W3[wb+7u],  Dot16(h6, W3[wb+6u],  Dot16(h5, W3[wb+5u],  Dot16(h4, W3[wb+4u],
-          Dot16(h3, W3[wb+3u],  Dot16(h2, W3[wb+2u],  Dot16(h1, W3[wb+1u],  Dot16(h0, W3[wb+0u],  0))))))));
-    a.y = Dot16(h7, W3[wb+15u], Dot16(h6, W3[wb+14u], Dot16(h5, W3[wb+13u], Dot16(h4, W3[wb+12u],
-          Dot16(h3, W3[wb+11u], Dot16(h2, W3[wb+10u], Dot16(h1, W3[wb+9u],  Dot16(h0, W3[wb+8u],  0))))))));
-    a.z = Dot16(h7, W3[wb+23u], Dot16(h6, W3[wb+22u], Dot16(h5, W3[wb+21u], Dot16(h4, W3[wb+20u],
-          Dot16(h3, W3[wb+19u], Dot16(h2, W3[wb+18u], Dot16(h1, W3[wb+17u], Dot16(h0, W3[wb+16u], 0))))))));
-    a.w = Dot16(h7, W3[wb+31u], Dot16(h6, W3[wb+30u], Dot16(h5, W3[wb+29u], Dot16(h4, W3[wb+28u],
-          Dot16(h3, W3[wb+27u], Dot16(h2, W3[wb+26u], Dot16(h1, W3[wb+25u], Dot16(h0, W3[wb+24u], 0))))))));
+    int4 a = Dot16x4(h0, W3[wb+0u], W3[wb+8u],  W3[wb+16u], W3[wb+24u], int4(0,0,0,0));
+    a = Dot16x4(h1, W3[wb+1u], W3[wb+9u],  W3[wb+17u], W3[wb+25u], a);
+    a = Dot16x4(h2, W3[wb+2u], W3[wb+10u], W3[wb+18u], W3[wb+26u], a);
+    a = Dot16x4(h3, W3[wb+3u], W3[wb+11u], W3[wb+19u], W3[wb+27u], a);
+    a = Dot16x4(h4, W3[wb+4u], W3[wb+12u], W3[wb+20u], W3[wb+28u], a);
+    a = Dot16x4(h5, W3[wb+5u], W3[wb+13u], W3[wb+21u], W3[wb+29u], a);
+    a = Dot16x4(h6, W3[wb+6u], W3[wb+14u], W3[wb+22u], W3[wb+30u], a);
+    a = Dot16x4(h7, W3[wb+7u], W3[wb+15u], W3[wb+23u], W3[wb+31u], a);
     return PackResF4(sk, a, K3[kb], D3[kb], KS[kb]);
 }
 uint4 Conv128to16W3(uint4 h0, uint4 h1, uint4 h2, uint4 h3, uint4 h4, uint4 h5, uint4 h6, uint4 h7, uint wb, uint kb, uint4 sk) {
@@ -1737,11 +2169,10 @@ uint4 Conv128to16W3(uint4 h0, uint4 h1, uint4 h2, uint4 h3, uint4 h4, uint4 h5, 
         Conv128to4W3(h0, h1, h2, h3, h4, h5, h6, h7, wb + 96u, kb + 3u, sk.w));
 }
 uint Conv64to4Up(uint4 r0, uint4 r1, uint4 r2, uint4 r3, uint wb, uint kb, uint sk) {
-    int4 a;
-    a.x = Dot16(r3, WUP[wb+3u],  Dot16(r2, WUP[wb+2u],  Dot16(r1, WUP[wb+1u],  Dot16(r0, WUP[wb+0u],  0))));
-    a.y = Dot16(r3, WUP[wb+7u],  Dot16(r2, WUP[wb+6u],  Dot16(r1, WUP[wb+5u],  Dot16(r0, WUP[wb+4u],  0))));
-    a.z = Dot16(r3, WUP[wb+11u], Dot16(r2, WUP[wb+10u], Dot16(r1, WUP[wb+9u],  Dot16(r0, WUP[wb+8u],  0))));
-    a.w = Dot16(r3, WUP[wb+15u], Dot16(r2, WUP[wb+14u], Dot16(r1, WUP[wb+13u], Dot16(r0, WUP[wb+12u], 0))));
+    int4 a = Dot16x4(r0, WUP[wb+0u], WUP[wb+4u], WUP[wb+8u],  WUP[wb+12u], int4(0,0,0,0));
+    a = Dot16x4(r1, WUP[wb+1u], WUP[wb+5u], WUP[wb+9u],  WUP[wb+13u], a);
+    a = Dot16x4(r2, WUP[wb+2u], WUP[wb+6u], WUP[wb+10u], WUP[wb+14u], a);
+    a = Dot16x4(r3, WUP[wb+3u], WUP[wb+7u], WUP[wb+11u], WUP[wb+15u], a);
     return PackResF4(sk, a, KU[kb], DU[kb], KSU[kb]);
 }
 uint4 Conv64to16Up(uint4 r0, uint4 r1, uint4 r2, uint4 r3, uint wb, uint kb, uint4 sk) {
@@ -1758,7 +2189,12 @@ void fsr4_model_v07_fp8_no_scale_pass9(uint3 gid : SV_GroupID, uint gtid : SV_Gr
     const uint x = gid.x * 64u + gtid, y = gid.y;
 )HLSL";
     os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
-    os << "    const uint2 dim = tensorSizes[9].xy;\n";
+    if (halfWidth) {
+        os << "    const uint2 outDim = (ScratchBuffer.Load2(0u) + 1u) >> 1u;\n";
+        os << "    const uint2 dim = (outDim + 1u) >> 1u;\n";
+    } else {
+        os << "    const uint2 dim = tensorSizes[9].xy;\n";
+    }
     os << "    if (x >= dim.x || y >= dim.y) return;\n";
     os << "    const uint base0 = " << bIn64 << "u + y * " << s64 << "u + x * 16u;\n";
     os << "    const uint base1 = " << (bIn64 + pl64) << "u + y * " << s64 << "u + x * 16u;\n";
@@ -1770,8 +2206,16 @@ void fsr4_model_v07_fp8_no_scale_pass9(uint3 gid : SV_GroupID, uint gtid : SV_Gr
             uint32_t off = dy * s64 + dx * 16u;
             uint32_t t = dy * 3 + dx;
             os << "    {\n";
-            os << "        uint4 v0 = ScratchBuffer.Load4(base0 + " << off << "u);\n";
-            os << "        uint4 v1 = ScratchBuffer.Load4(base1 + " << off << "u);\n";
+            if (halfWidth && !(dy == 1 && dx == 1)) {
+                os << "        uint4 v0 = uint4(0u,0u,0u,0u), v1 = uint4(0u,0u,0u,0u);\n";
+                os << "        if (uint(int(x) + " << (dx - 1) << ") < dim.x && uint(int(y) + " << (dy - 1) << ") < dim.y) {\n";
+                os << "            v0 = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+                os << "            v1 = ScratchBuffer.Load4(base1 + " << off << "u);\n";
+                os << "        }\n";
+            } else {
+                os << "        uint4 v0 = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+                os << "        uint4 v1 = ScratchBuffer.Load4(base1 + " << off << "u);\n";
+            }
             if (dy == 1 && dx == 1) os << "        skip0 = v0; skip1 = v1;\n";
             os << "        AccTap16(v0, " << (t * 16u) << "u, a0, a1, a2, a3);\n";
             os << "        AccTap16(v1, " << ((9u + t) * 16u) << "u, b0, b1, b2, b3);\n";
@@ -1800,7 +2244,11 @@ void fsr4_model_v07_fp8_no_scale_pass9(uint3 gid : SV_GroupID, uint gtid : SV_Gr
         uint32_t dy = sp >> 1, dx = sp & 1;
         os << "    {\n";
         os << "        uint ox = ox0 + " << dx << "u, oy = oy0 + " << dy << "u;\n";
-        os << "        if (ox < " << w32 << "u && oy < " << h32 << "u) {\n";
+        if (halfWidth) {
+            os << "        if (ox < outDim.x && oy < outDim.y) {\n";
+        } else {
+            os << "        if (ox < " << w32 << "u && oy < " << h32 << "u) {\n";
+        }
         os << "            uint hrOff = (oy + 1u) * " << s32 << "u + (ox + 1u) * 16u;\n";
         os << "            uint4 e0 = ScratchBuffer.Load4(" << bEnc32 << "u + hrOff);\n";
         os << "            uint4 e1 = ScratchBuffer.Load4(" << (bEnc32 + pl32) << "u + hrOff);\n";
@@ -1816,7 +2264,7 @@ void fsr4_model_v07_fp8_no_scale_pass9(uint3 gid : SV_GroupID, uint gtid : SV_Gr
 // 12. PASS 11 (32->64->32 Direct-Load Zero-Alloca + 2x2 Up + pass2 Skip)
 //     Supports both RDNA 3 (64,1,1 + CsTensorSizes) and RDNA 2 Navi2 (8,4,1 2D dispatch)!
 // ============================================================================
-static inline bool generatePass11HLSL(const QuantBlock& qb, const QuantConv& qup, bool is1080p, const std::string& outPath, bool is2d8x4 = false) {
+static inline bool generatePass11HLSL(const QuantBlock& qb, const QuantConv& qup, bool is1080p, const std::string& outPath, bool is2d8x4 = false, bool halfWidth = false) {
     uint32_t maxX = is1080p ? 479u : 959u, maxY = is1080p ? 269u : 539u;
     uint32_t w16 = is1080p ? 960u : 1920u, h16 = is1080p ? 540u : 1080u;
     uint32_t s16 = is1080p ? 15392u : 30752u, s32 = is1080p ? 7712u : 15392u;
@@ -1919,11 +2367,21 @@ uint4 Conv32to16Up(uint4 r0, uint4 r1, uint wb, uint4 encSkip) {
         os << "\n[WaveSize(32)]\n[numthreads(8, 4, 1)]\nvoid fsr4_model_v07_fp8_no_scale_pass11(uint3 dtid : SV_DispatchThreadID) {\n";
         os << "    const uint x = dtid.x, y = dtid.y;\n";
         os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
+        if (halfWidth) {
+            os << "    const uint2 outDim = ScratchBuffer.Load2(0u);\n";
+            os << "    const uint2 dim = (outDim + 1u) >> 1u;\n";
+            os << "    if (x >= dim.x || y >= dim.y) return;\n";
+        }
     } else {
         os << "\n[WaveSize(64)]\n[numthreads(64, 1, 1)]\nvoid fsr4_model_v07_fp8_no_scale_pass11(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {\n";
         os << "    const uint x = gid.x * 64u + gtid, y = gid.y;\n";
         os << "    if (x > " << maxX << "u || y > " << maxY << "u) return;\n";
-        os << "    const uint2 dim = tensorSizes[11].xy;\n";
+        if (halfWidth) {
+            os << "    const uint2 outDim = ScratchBuffer.Load2(0u);\n";
+            os << "    const uint2 dim = (outDim + 1u) >> 1u;\n";
+        } else {
+            os << "    const uint2 dim = tensorSizes[11].xy;\n";
+        }
         os << "    if (x >= dim.x || y >= dim.y) return;\n";
     }
     os << "    int4 a0 = int4(0,0,0,0), a1 = int4(0,0,0,0), a2 = int4(0,0,0,0), a3 = int4(0,0,0,0);\n";
@@ -1933,7 +2391,13 @@ uint4 Conv32to16Up(uint4 r0, uint4 r1, uint wb, uint4 encSkip) {
         for (int dx = 0; dx < 3; ++dx) {
             uint32_t off = dy * s32 + dx * 16u;
             uint32_t t = dy * 3 + dx;
-            os << "    {\n        uint4 v = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+            if (halfWidth && !(dy == 1 && dx == 1)) {
+                os << "    {\n        uint4 v = uint4(0u, 0u, 0u, 0u);\n";
+                os << "        if (uint(int(x) + " << (dx - 1) << ") < dim.x && uint(int(y) + " << (dy - 1) << ") < dim.y)\n";
+                os << "            v = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+            } else {
+                os << "    {\n        uint4 v = ScratchBuffer.Load4(base0 + " << off << "u);\n";
+            }
             if (dy == 1 && dx == 1) os << "        skip0 = v;\n";
             os << "        AccTap16(v, " << (t * 16u) << "u, a0, a1, a2, a3);\n    }\n";
         }
@@ -1949,19 +2413,28 @@ uint4 Conv32to16Up(uint4 r0, uint4 r1, uint wb, uint4 encSkip) {
     os << "    const uint ox0 = x * 2u, oy0 = y * 2u;\n";
     os << "    const uint hrRow0 = (oy0 + 1u) * " << s16 << "u + (ox0 + 1u) * 16u;\n";
     os << "    const uint hrRow1 = hrRow0 + " << s16 << "u;\n";
-    os << "    {\n        uint4 e0 = ScratchBuffer.Load4(hrRow0), e1 = ScratchBuffer.Load4(hrRow0 + 16u);\n";
-    os << "        uint4 o0 = Conv32to16Up(r0, r1, 0u, e0), o1 = Conv32to16Up(r0, r1, 32u, e1);\n";
-    os << "        if (oy0 < " << h16 << "u) { if (ox0 < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow0, o0); if ((ox0 + 1u) < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow0 + 16u, o1); }\n    }\n";
-    os << "    {\n        uint4 e0 = ScratchBuffer.Load4(hrRow1), e1 = ScratchBuffer.Load4(hrRow1 + 16u);\n";
-    os << "        uint4 o0 = Conv32to16Up(r0, r1, 64u, e0), o1 = Conv32to16Up(r0, r1, 96u, e1);\n";
-    os << "        if ((oy0 + 1u) < " << h16 << "u) { if (ox0 < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow1, o0); if ((ox0 + 1u) < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow1 + 16u, o1); }\n    }\n}\n";
+    if (halfWidth) {
+        os << "    if (oy0 < outDim.y) {\n        uint4 e0 = ScratchBuffer.Load4(hrRow0), e1 = ((ox0 + 1u) < outDim.x) ? ScratchBuffer.Load4(hrRow0 + 16u) : uint4(0u,0u,0u,0u);\n";
+        os << "        uint4 o0 = Conv32to16Up(r0, r1, 0u, e0), o1 = Conv32to16Up(r0, r1, 32u, e1);\n";
+        os << "        if (ox0 < outDim.x) ScratchBuffer.Store4(" << bOut16 << "u + hrRow0, o0); if ((ox0 + 1u) < outDim.x) ScratchBuffer.Store4(" << bOut16 << "u + hrRow0 + 16u, o1);\n    }\n";
+        os << "    if ((oy0 + 1u) < outDim.y) {\n        uint4 e0 = ScratchBuffer.Load4(hrRow1), e1 = ((ox0 + 1u) < outDim.x) ? ScratchBuffer.Load4(hrRow1 + 16u) : uint4(0u,0u,0u,0u);\n";
+        os << "        uint4 o0 = Conv32to16Up(r0, r1, 64u, e0), o1 = Conv32to16Up(r0, r1, 96u, e1);\n";
+        os << "        if (ox0 < outDim.x) ScratchBuffer.Store4(" << bOut16 << "u + hrRow1, o0); if ((ox0 + 1u) < outDim.x) ScratchBuffer.Store4(" << bOut16 << "u + hrRow1 + 16u, o1);\n    }\n}\n";
+    } else {
+        os << "    {\n        uint4 e0 = ScratchBuffer.Load4(hrRow0), e1 = ScratchBuffer.Load4(hrRow0 + 16u);\n";
+        os << "        uint4 o0 = Conv32to16Up(r0, r1, 0u, e0), o1 = Conv32to16Up(r0, r1, 32u, e1);\n";
+        os << "        if (oy0 < " << h16 << "u) { if (ox0 < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow0, o0); if ((ox0 + 1u) < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow0 + 16u, o1); }\n    }\n";
+        os << "    {\n        uint4 e0 = ScratchBuffer.Load4(hrRow1), e1 = ScratchBuffer.Load4(hrRow1 + 16u);\n";
+        os << "        uint4 o0 = Conv32to16Up(r0, r1, 64u, e0), o1 = Conv32to16Up(r0, r1, 96u, e1);\n";
+        os << "        if ((oy0 + 1u) < " << h16 << "u) { if (ox0 < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow1, o0); if ((ox0 + 1u) < " << w16 << "u) ScratchBuffer.Store4(" << bOut16 << "u + hrRow1 + 16u, o1); }\n    }\n}\n";
+    }
     return writeTextFile(outPath, os.str());
 }
 
 // ============================================================================
 // 13. POSTPASS (Wave32 Hardware INT8 WMMA v5 + 9 KB AoS LDS + ReLU-256 + Folded exp2)
 // ============================================================================
-static inline bool generatePostpassHLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath) {
+static inline bool generatePostpassHLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u) {
     std::vector<uint32_t> wFlat(15 * 16 * 4);
     int m = 0;
     uint32_t tmp[4];
@@ -2109,7 +2582,7 @@ void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {
     int sy = int(gy16) + int(ty) - 1;
     uint4 v = uint4(0u, 0u, 0u, 0u);
     if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {
-        v = ScratchBuffer.Load4(uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
+        v = ScratchBuffer.Load4()HLSL" << inBaseOverride << R"HLSL(u + uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
     }
     uint b = idx * 4u;
     sMem[b + 0u] = v.x; sMem[b + 1u] = v.y; sMem[b + 2u] = v.z; sMem[b + 3u] = v.w;
@@ -2435,7 +2908,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
 // ============================================================================
 // 13B. POSTPASS RDNA 2 (Wave64 Zero-Alloca DP4A + 9 KB Dual-Reuse LDS + Folded exp2, ZERO WMMA!)
 // ============================================================================
-static inline bool generatePostpassRDNA2HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath) {
+static inline bool generatePostpassRDNA2HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u) {
     std::vector<uint32_t> w1Flat(144 * 4), w2Flat(32 * 4), w3Flat(32 * 4), w4Flat(32 * 4);
     for (int t = 0; t < 9; ++t)
         for (int oc = 0; oc < 16; ++oc)
@@ -2552,7 +3025,7 @@ void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {
     int sy = int(gy16) + int(ty) - 1;
     uint4 v = uint4(0u, 0u, 0u, 0u);
     if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {
-        v = ScratchBuffer.Load4(uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
+        v = ScratchBuffer.Load4()HLSL" << inBaseOverride << R"HLSL(u + uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
     }
     uint b = idx * 4u;
     sMem[b + 0u] = v.x; sMem[b + 1u] = v.y; sMem[b + 2u] = v.z; sMem[b + 3u] = v.w;
@@ -2979,7 +3452,7 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
 // ============================================================================
 // 15. HYBRID INTERNAL-FP16 POSTPASS (Wave64 dot2add + 9 KB Dual-Reuse LDS + Folded exp2, 0 WMMA, 0 alloca)
 // ============================================================================
-static inline bool generatePostpassFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath) {
+static inline bool generatePostpassFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u, bool halfWidth = false) {
     const auto& fb = nm.pp_f16;
     float maxW1 = 1e-7f;
     for (int t = 0; t < 9; ++t)
@@ -3152,8 +3625,22 @@ void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {
     int sy = int(gy16) + int(ty) - 1;
     uint4 v = uint4(0u, 0u, 0u, 0u);
     if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {
-        v = ScratchBuffer.Load4(uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
+)HLSL";
+    if (halfWidth) {
+        os << "        int hwW = (halfW + 1) >> 1;\n";
+        os << "        int k = sx >> 1;\n";
+        os << "        int k2 = ((sx & 1) == 0) ? max(k - 1, 0) : min(k + 1, hwW - 1);\n";
+        os << "        uint rBase = " << inBaseOverride << "u + uint(sy + 1) * " << pl.rowStride << "u;\n";
+        os << "        uint4 va = ScratchBuffer.Load4(rBase + uint(k + 1) * 16u);\n";
+        os << "        uint4 vb = ScratchBuffer.Load4(rBase + uint(k2 + 1) * 16u);\n";
+        os << "        v.x = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.x)) * 3 + unpack_s8s32(int8_t4_packed(vb.x)) + 2) >> 2));\n";
+        os << "        v.y = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.y)) * 3 + unpack_s8s32(int8_t4_packed(vb.y)) + 2) >> 2));\n";
+        os << "        v.z = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.z)) * 3 + unpack_s8s32(int8_t4_packed(vb.z)) + 2) >> 2));\n";
+        os << "        v.w = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.w)) * 3 + unpack_s8s32(int8_t4_packed(vb.w)) + 2) >> 2));\n";
+    } else {
+        os << "        v = ScratchBuffer.Load4(" << inBaseOverride << "u + uint(sy + 1) * " << pl.rowStride << "u + uint(sx + 1) * 16u);\n";
     }
+    os << R"HLSL(    }
     uint b = idx * 4u;
     sMem[b + 0u] = v.x; sMem[b + 1u] = v.y; sMem[b + 2u] = v.z; sMem[b + 3u] = v.w;
 }
@@ -3435,7 +3922,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
 //     Wave32 v_wmma_f32_16x16x16_f16 + VGPR Diet (early rec store, half4 spKer, streamed W2->W3)
 //     + 9 KB Dual-Reuse LDS + Folded exp2 + All 4 Color Spaces (0 alloca, 30 WMMAs / 32 px!)
 // ============================================================================
-static inline bool generatePostpassWmmaFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath) {
+static inline bool generatePostpassWmmaFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u) {
     const auto& fb = nm.pp_f16;
     float maxW1 = 1e-7f;
     for (int t = 0; t < 9; ++t)
@@ -3598,7 +4085,7 @@ void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {
     int sy = int(gy16) + int(ty) - 1;
     uint4 v = uint4(0u, 0u, 0u, 0u);
     if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {
-        v = ScratchBuffer.Load4(uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
+        v = ScratchBuffer.Load4()HLSL" << inBaseOverride << R"HLSL(u + uint(sy + 1) * )HLSL" << pl.rowStride << R"HLSL(u + uint(sx + 1) * 16u);
     }
     uint b = idx * 4u;
     sMem[b + 0u] = v.x; sMem[b + 1u] = v.y; sMem[b + 2u] = v.z; sMem[b + 3u] = v.w;

@@ -5,3 +5,7 @@ EXPORTS
     ffxDestroyContext
     ffxDispatch
     ffxQuery
+    NoExcuseSR_HasTurbo
+    NoExcuseSR_GetMode
+    NoExcuseSR_SetMode
+    NoExcuseSR_IsActive
