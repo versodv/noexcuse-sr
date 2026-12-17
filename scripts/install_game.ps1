@@ -93,5 +93,5 @@ Copy-Item (Join-Path $ScriptDir "amd_fidelityfx_upscaler_dx12.dll") $targetDll -
 Copy-Item $cachedBin $targetBin -Force
 
 Write-Host "`n[SUCCESS] NoExcuse-SR v2.1.0 installed in $GameDir!" -ForegroundColor Green
-Write-Host "  Press [Home] in-game to live-switch FSR4+ <-> FSR4- (auto-merges into NoExcuse-FG v1.5.8+ menu when installed)." -ForegroundColor Cyan
+Write-Host "  Press [Home] in-game to live-switch FSR4+ <-> FSR4- (auto-merges into NoExcuse-FG v1.5.7.2+ menu when installed)." -ForegroundColor Cyan
 Write-Host "  Check log after launching game: $LocalCache\fsr412_rdna3_opt.log" -ForegroundColor Gray

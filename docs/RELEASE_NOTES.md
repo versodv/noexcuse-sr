@@ -1,6 +1,6 @@
 # NoExcuse-SR __TAG__ — `FSR4+` & Flat Half-Width 12-Pass `FSR4-` + Unified `NoExcuse-FG` Menu
 
-**NoExcuse-SR __TAG__** adds live in-game **`FSR4+` ↔ `FSR4-`** switching, a **zero-sawtooth Half-Width (`2×1`) Full 12-Pass RDNA 4 FP8 U-Net** performance mode (`+32–41%` faster than Stock with `0.006 ms` flat frametimes), a zero-hook post-DWM `[Home]` overlay, and **seamless single-menu integration with [`NoExcuse-FG v1.5.8+`](https://github.com/versodv/noexcuse-fg/releases/latest)**!
+**NoExcuse-SR __TAG__** adds live in-game **`FSR4+` ↔ `FSR4-`** switching, a **zero-sawtooth Half-Width (`2×1`) Full 12-Pass RDNA 4 FP8 U-Net** performance mode (`+32–41%` faster than Stock with `0.006 ms` flat frametimes), a zero-hook post-DWM `[Home]` overlay, and **seamless single-menu integration with [`NoExcuse-FG v1.5.7.2+`](https://github.com/versodv/noexcuse-fg/releases/latest)**!
 
 > **Zero Proprietary AMD Blobs:** This release package contains **only** local tools and the lock-free proxy DLL. On first run, `install_game.bat` compiles all **384 unified shaders** (`192` `FSR4+` + `192` `FSR4-`) locally from your own official AMD FSR `4.1.2.4555` `amd_fidelityfx_upscaler_dx12.dll`.
 
@@ -16,8 +16,8 @@
   - Runs **ALL 12 exact AMD RDNA 4 FP8 U-Net passes** (`1/2`, `1/4`, `1/8` multi-scale disocclusion rejection!) on **every single frame** at half horizontal width (`W2/2 × H2`, LDS 32-thread `2×1` `AvgPool` in `prepass:HW` + `3:1` horizontal bilinear upsample in `postpass:HW`, skipping all 13 `*_post` padding passes via internal `safeBounds`).
   - **100% flat frametimes (`0.006 ms` Even/Odd delta):** Zero even/odd sawtooth jitter and zero 1-frame temporal feature lag/ghosting behind moving characters or foliage!
 
-### 2. Unified `NoExcuse-FG v1.5.8+` Single-Menu Integration & Zero-Hook Standalone `[Home]` Menu
-- **Together with [`NoExcuse-FG v1.5.8+`](https://github.com/versodv/noexcuse-fg/releases/latest):** `NoExcuse-SR` detects `NoExcuseFG_HasMenu` automatically and yields its standalone overlay, adding a single **`SR Mode: [FSR4+] [FSR4-]`** row directly inside `NoExcuse-FG`'s `[Home]` menu (with live hover descriptions and persistent `noexcuse_sr.ini` saving).
+### 2. Unified `NoExcuse-FG v1.5.7.2+` Single-Menu Integration & Zero-Hook Standalone `[Home]` Menu
+- **Together with [`NoExcuse-FG v1.5.7.2+`](https://github.com/versodv/noexcuse-fg/releases/latest):** `NoExcuse-SR` detects `NoExcuseFG_HasMenu` automatically and yields its standalone overlay, adding a single **`SR Mode: [FSR4+] [FSR4-]`** row directly inside `NoExcuse-FG`'s `[Home]` menu (with live hover descriptions and persistent `noexcuse_sr.ini` saving).
 - **Standalone (`NoExcuse-SR` only):** Press **`Home`** anytime to open a crisp, click-through-when-closed **post-DWM `UpdateLayeredWindow`** overlay (`0.000 ms` GPU, `0` DXGI/D3D12 hooks — completely immune to in-game motion blur, bloom, ACES tonemapping, and HDR10 PQ shifts!).
 
 ---
@@ -48,7 +48,7 @@
 1. Extract `__ZIPNAME__` to a folder.
 2. Run **`install_game.bat`** and enter your game's binary folder (e.g. `D:\Cyberpunk2077\bin\x64`).
    - Upgrading from `v2.0.0` automatically compiles the new 384-shader unified cache (`fsr412_opt_v210_unified.bin`, ~90 s one-time) so both `FSR4+` and `FSR4-` work immediately.
-   - To pair with Frame Generation in one unified menu, install **[NoExcuse-FG `v1.5.8+`](https://github.com/versodv/noexcuse-fg/releases/latest)** in the same game folder.
+   - To pair with Frame Generation in one unified menu, install **[NoExcuse-FG `v1.5.7.2+`](https://github.com/versodv/noexcuse-fg/releases/latest)** in the same game folder.
 3. Launch the game and press **`Home`** to switch between **`FSR4+`** and **`FSR4-`** live!
 
 ---

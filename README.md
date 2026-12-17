@@ -4,9 +4,9 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-sr?label=Release&color=ff429e)](https://github.com/versodv/noexcuse-sr/releases/latest)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
-[![NoExcuse-FG Compatible](https://img.shields.io/badge/NoExcuse--FG-v1.5.8%2B%20Unified%20Menu-00d4ff)](https://github.com/versodv/noexcuse-fg)
+[![NoExcuse-FG Compatible](https://img.shields.io/badge/NoExcuse--FG-v1.5.7.2%2B%20Unified%20Menu-00d4ff)](https://github.com/versodv/noexcuse-fg)
 
-NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy for AMD RDNA 2 & RDNA 3 GPUs. Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, NoExcuse-SR reads the **RDNA 4 Native FP8 (`E4M3FN`) models** (`Model B` + `Model A 3×`) directly from your own local official `amd_fidelityfx_upscaler_dx12.dll` (`4.1.2.4555`), recalibrates all 38 layers, and compiles **384 unified shaders** (`192` **`FSR4+`** + `192` **`FSR4-`**) on a unified **0-WMMA, 0-`AmdExt`, 0-`alloca`** backend — with **live in-game `[Home]` switching** and automatic single-menu integration with **[NoExcuse-FG `v1.5.8+`](https://github.com/versodv/noexcuse-fg)**!
+NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy for AMD RDNA 2 & RDNA 3 GPUs. Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, NoExcuse-SR reads the **RDNA 4 Native FP8 (`E4M3FN`) models** (`Model B` + `Model A 3×`) directly from your own local official `amd_fidelityfx_upscaler_dx12.dll` (`4.1.2.4555`), recalibrates all 38 layers, and compiles **384 unified shaders** (`192` **`FSR4+`** + `192` **`FSR4-`**) on a unified **0-WMMA, 0-`AmdExt`, 0-`alloca`** backend — with **live in-game `[Home]` switching** and automatic single-menu integration with **[NoExcuse-FG `v1.5.7.2+`](https://github.com/versodv/noexcuse-fg)**!
 
 > **Zero Proprietary AMD Blobs:** This repository contains **zero** AMD binaries, weights, or DXIL blobs. Everything is compiled locally from your own official `amd_fidelityfx_upscaler_dx12.dll` using `dxc.exe`.
 
@@ -20,7 +20,7 @@ NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX D
 | **`FSR4-`** | **Better Performance (`+32–41%` faster, Zero Sawtooth)** | **Half-Width (`2×1`) Full 12-Pass RDNA 4 FP8 U-Net** every single frame (`W2/2 × H2` + `3:1` bilinear upsample, full `1/2-1/4-1/8` disocclusion rejection, zero temporal lag) | **`1.03 ms`** (`+38%`) / **`2.19 ms`** (`+41%`, `-1.52 ms`) | **100% Flat** (`0.006 ms` delta) |
 
 ### Seamless `NoExcuse-FG` Coexistence
-- **With [`NoExcuse-FG v1.5.8+`](https://github.com/versodv/noexcuse-fg/releases/latest):** `NoExcuse-SR` automatically yields its standalone overlay and appears as a single **`SR Mode: [FSR4+] [FSR4-]`** control inside `NoExcuse-FG`'s `[Home]` menu (no overlapping menus!).
+- **With [`NoExcuse-FG v1.5.7.2+`](https://github.com/versodv/noexcuse-fg/releases/latest):** `NoExcuse-SR` automatically yields its standalone overlay and appears as a single **`SR Mode: [FSR4+] [FSR4-]`** control inside `NoExcuse-FG`'s `[Home]` menu (no overlapping menus!).
 - **Standalone (`NoExcuse-SR` only):** Press **`Home`** to toggle the built-in post-DWM `UpdateLayeredWindow` menu (`0.000 ms` GPU, `0` DXGI/D3D12 hooks — unaffected by game motion blur, bloom, ACES tonemapping, or HDR10 PQ). Your selection is saved persistently in `noexcuse_sr.ini`.
 
 ---
@@ -63,7 +63,7 @@ Measured live on RX 7800 XT (`verify_gpu_all7.exe` / `verify_perf_up_gpu.exe`, F
 2. Run **`install_game.bat`** and enter your game's binary folder (e.g. `D:\Cyberpunk2077\bin\x64`).
    - If your game ships an older FSR 4.1.1 DLL, pass your local official `4.1.2.4555` DLL via:
      `powershell -ExecutionPolicy Bypass -File .\install_game.ps1 -GameDir "<game_dir>" -OfficialDll "<path\to\4.1.2.4555\amd_fidelityfx_upscaler_dx12.dll>"`
-3. *(Optional)* Install **[NoExcuse-FG `v1.5.8+`](https://github.com/versodv/noexcuse-fg/releases/latest)** in the same folder to control both Multi-Frame Generation and `FSR4+ / FSR4-` from a single `[Home]` menu.
+3. *(Optional)* Install **[NoExcuse-FG `v1.5.7.2+`](https://github.com/versodv/noexcuse-fg/releases/latest)** in the same folder to control both Multi-Frame Generation and `FSR4+ / FSR4-` from a single `[Home]` menu.
 4. Launch your game and press **`Home`** to switch `FSR4+ ↔ FSR4-` live!
 
 ---
