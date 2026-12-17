@@ -213,8 +213,8 @@ public:
 
         int showIdx = (hoverPill == 0 || hoverPill == 1) ? hoverPill : srMode;
         const char* desc = (showIdx == 1)
-            ? "Better Performance (+32-41% faster, flat frametime)"
-            : "Better than Stock FSR 4 (RDNA 4 FP8) + Faster";
+            ? "Better Performance (-32% to -41% GPU time, flat frametime)"
+            : "Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)";
         drawText(m_fSmall, 20, 99, desc, (showIdx == 1) ? cyan : pink, 0.98f);
 
         fillRound(x0 + 16, 121, x1 - 16, 122, 0.5f, pillRim, pillRim, 0.35f);
