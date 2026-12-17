@@ -466,8 +466,8 @@ int main(int argc, char** argv) {
         }
     }
     printf("  Target Arch  : %s\n",
-        useRdna2 ? "RDNA 2 (0-WMMA, 0-AmdExt, 0-alloca Wave64 DP4A + LDS)"
-                 : "RDNA 3 (Hybrid HW INT8 WMMA + Wave64 Direct-Load DP4A + LDS)");
+        useRdna2 ? "RDNA 2 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"
+                 : "RDNA 3 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)");
 
     std::string prepassNeHlslB = (tmpDir / "prepass_ne_B.hlsl").string();
     std::string prepassNeHlslA = (tmpDir / "prepass_ne_A.hlsl").string();
@@ -516,15 +516,9 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass6") {
-            if (useRdna2) {
-                if (noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
-                    ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                }
-            } else {
-                flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
-                if (noexcuse::generatePass6HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
-                    ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                }
+            // Wave64 Direct-Load DP4A beats Wave32 INT8 WMMA on BOTH RDNA 3 (-19%) and RDNA 2 (-41%) with 0 AmdExt!
+            if (noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl)) {
+                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass7") {
             if (noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl)) {
@@ -558,15 +552,9 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl) &&
                 noexcuse::parseStockLayout(stockLl, pl)) {
                 if (cs.name == "fsr4_model_v07_fp8_no_scale_postpass") {
-                    if (useRdna2) {
-                        if (noexcuse::generatePostpassRDNA2HLSL(neModel, pl, genHlsl)) {
-                            ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                        }
-                    } else {
-                        flags |= fsr4opt::FLAG_NEEDS_AMD_EXT_UAV;
-                        if (noexcuse::generatePostpassHLSL(neModel, pl, genHlsl)) {
-                            ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                        }
+                    // Wave64 Internal-FP16 dot2add + VGPR-diet + 14 KB Dual-Reuse LDS (covers Native AA 1.0x too! 0 WMMA, 0 AmdExt — beats FP16 WMMA 0.259ms vs 0.386ms on RX 7800 XT!)
+                    if (noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl)) {
+                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass1" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass2" ||
