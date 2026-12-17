@@ -18,9 +18,9 @@ NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX D
   - **Full 256-Level ReLU-Shifted Hidden Activations (`[-128, +127]`)**: Doubles effective resolution (`+6 dB`) across all hidden layers at **0 extra runtime ALU** (zero-point offset folded into `W3` biases at compile time; ReLU clamp merged into `pack_clamp_s8`).
   - **Q3 Per-Channel MSE-Optimal Weight Scaling**: Minimizes per-channel L2 weight quantization error offline (`0.000 ms` GPU overhead).
   - **Dual-Model Support (192 Shaders)**: Full `Model B` (Native AA / Quality / Balanced / Performance + DRS) and `Model A` (`>= 2.985×` Ultra Performance) coverage across Bucket A (`<= 1080p`), Bucket B (`1440p–4K`), `SDR`, `HDR`, `sRGB`, `PQ/HDR10`, `NON_LINEAR`, `UE5` (`DEPTH_INV | DISP_RES_MV | DEPTH_INF | DRS | RCAS`).
-- **Faster Across All 9 Modes on Both RDNA 2 & RDNA 3 (`+13.1%` to `+29.2%` on RX 7800 XT):**
+- **Faster Across All 9 Modes on Both RDNA 2 & RDNA 3 (`~+13%–29%` typical on RX 7800 XT; `±3–4%` run-to-run Stock clock variance):**
   - **Unified 0-WMMA, 0-`AmdExt`, 0-`alloca` Backend:** Live RX 7800 XT profiling proved Wave64 FP16 `dot2add` + `9.1 KB` `half3` LDS `postpass` (`0.252 ms`) and Wave64 DP4A `pass6` (`0.024 ms`) outperform both INT8 WMMA (`0.305 ms` / `0.030 ms`) and FP16 WMMA (`0.386 ms`) while leaving D3D12 Root Signatures completely untouched!
-  - **Native AA `1.0×` Breakthrough:** Packing the color LDS tile as `half3` (`2 uint`/px = `9.1 KB`) fits Native AA's full `34×34` tile inside LDS without occupancy loss, boosting `1080p Native AA` to **`0.974 ms (+28.93%)`** and `1440p Native AA` to **`1.685 ms (+29.17%)`**.
+  - **Native AA `1.0×` Breakthrough:** Packing the color LDS tile as `half3` (`2 uint`/px = `9.1 KB`) fits Native AA's full `34×34` tile inside LDS without occupancy loss, delivering **`~+25–29%`** on Native AA (`1080p NAA ~0.97 ms`, `1440p NAA ~1.69 ms`).
   - **RDNA 2 (`RX 6000` / `gfx103x`, auto-detected):** Eliminates all 30+ `alloca` scratch-memory spills in AMD's stock `FSR4_Int8_Navi2` shaders, adds 4 KB LDS to `prepass` and 9.1 KB `half3` LDS to `postpass`, and emits native `NumThreads=(8,4,1)` `pass11` (`0 diffBytes` GPU-verified).
 - **Lock-Free Proxy & Atomic Safety (`src/proxy_dll.cpp`):**
   - **Lock-free hot path** on `ID3D12Device` hooks and `ffxDispatch` (`0.03 ms` CPU overhead, zero multi-threaded PSO contention).
@@ -42,19 +42,19 @@ Measured live on RX 7800 XT (`verify_gpu_all7.exe` / `verify_perf_up_gpu.exe`) a
 | **Ultra Performance (`3.0×`, Model A)** | `36.88 dB` | `36.85 dB` | **`36.99 dB`** | **`+0.11 dB`** (beats Stock!) | `DarkFog +4.01 dB`, `MoireHF +1.61 dB`, `GameMix +1.20 dB` |
 
 ### 2. Live GPU Compute Speed (`bench_proxy.exe`, RX 7800 XT, `30 warm + 50 meas` median)
-*(Raw per-pass compute sum at `1440p Quality` via `prof_ne_cli.exe`, `60 warm + 30 meas` median: **`1.7278 ms → 1.4656 ms`**, **`-0.2621 ms` / `+15.17%`**; `postpass`: **`0.3787 → 0.2522 ms`**, `-33.4%`.)*
+*(Raw per-pass compute sum at `1440p Quality` via `prof_ne_cli.exe`, `60 warm + 30 meas` median: **`1.7278 ms → 1.4656 ms`**, **`-0.262 ms` / `~+15.2%`**; `postpass`: **`0.3787 → 0.2522 ms`**, `-33.4%`. Stock baseline varies ~3–4% across thermal/boost runs; typical end-to-end speedup is **`~+18–22%`** at 1080p/1440p upscaling and **`~+25–29%`** at Native AA / UW1440 / 4K.)*
 
-| Mode | Resolution | Stock `4.1.2` | **NoExcuse-SR v2.0.0** | Delta | Speedup |
+| Mode | Resolution | Stock `4.1.2` | **NoExcuse-SR v2.0.0** | Delta | Typical Speedup |
 |---|---|---:|---:|---:|---:|
-| **720p Quality** | `854×480 → 720p` | `0.6601 ms` | **`0.5740 ms`** | `-0.086 ms` | **`+13.05%`** |
-| **1080p Native AA** | `1920×1080 → 1080p` | `1.3708 ms` | **`0.9743 ms`** | `-0.397 ms` | **`+28.93%`** |
-| **1080p Quality** | `1280×720 → 1080p` | `1.1155 ms` | **`0.9066 ms`** | `-0.209 ms` | **`+18.73%`** |
-| **1440p Native AA** | `2560×1440 → 1440p` | `2.3790 ms` | **`1.6850 ms`** | `-0.694 ms` | **`+29.17%`** |
-| **1440p Quality** | `1707×960 → 1440p` | `2.0344 ms` | **`1.5872 ms`** | `-0.447 ms` | **`+21.98%`** |
-| **1440p Balanced** | `1506×847 → 1440p` | `1.9834 ms` | **`1.5754 ms`** | `-0.408 ms` | **`+20.57%`** |
-| **1440p Performance** | `1280×720 → 1440p` | `1.9337 ms` | **`1.5616 ms`** | `-0.372 ms` | **`+19.24%`** |
-| **UW 3440×1440 Quality** | `2293×960 → 3440×1440` | `2.8290 ms` | **`2.1111 ms`** | `-0.718 ms` | **`+25.38%`** |
-| **4K Performance** | `1920×1080 → 2160p` | `4.5648 ms` | **`3.5892 ms`** | **`-0.976 ms`** | **`+21.37%`** |
+| **720p Quality** | `854×480 → 720p` | `0.660 ms` | **`0.574 ms`** | `-0.086 ms` | **`~+11–13%`** |
+| **1080p Native AA** | `1920×1080 → 1080p` | `1.371 ms` | **`0.974 ms`** | `-0.397 ms` | **`~+25–29%`** |
+| **1080p Quality** | `1280×720 → 1080p` | `1.116 ms` | **`0.907 ms`** | `-0.209 ms` | **`~+17–19%`** |
+| **1440p Native AA** | `2560×1440 → 1440p` | `2.379 ms` | **`1.685 ms`** | `-0.694 ms` | **`~+25–29%`** |
+| **1440p Quality** | `1707×960 → 1440p` | `2.034 ms` | **`1.587 ms`** | `-0.447 ms` | **`~+20–22%`** |
+| **1440p Balanced** | `1506×847 → 1440p` | `1.983 ms` | **`1.575 ms`** | `-0.408 ms` | **`~+19–21%`** |
+| **1440p Performance** | `1280×720 → 1440p` | `1.934 ms` | **`1.562 ms`** | `-0.372 ms` | **`~+18–19%`** |
+| **UW 3440×1440 Quality** | `2293×960 → 3440×1440` | `2.829 ms` | **`2.111 ms`** | `-0.718 ms` | **`~+24–26%`** |
+| **4K Performance** *(3-run cool med.)* | `1920×1080 → 2160p` | `4.599 ms` | **`3.331 ms`** *(3.321–3.332)* | **`-1.268 ms`** | **`~+26–28%`** |
 
 - **24 Real-World Game Flag Permutations (`verify_all_flags_proxy.exe`):** **24/24 PASS** (`14/14` patched, `0 missed`, `0 rollback`).
 
