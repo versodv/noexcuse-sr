@@ -110,9 +110,10 @@ struct ContextInfo {
     TurboPsoTable turbo;
 };
 
-struct ClHookEntry {
-    PFN_ClDispatch origDispatch = nullptr;
-    PFN_ClSetPSO   origSetPSO   = nullptr;
+struct ClVtOverride {
+    void**                       vt = nullptr;
+    std::atomic<PFN_ClDispatch>  origDispatch{nullptr};
+    std::atomic<PFN_ClSetPSO>    origSetPSO{nullptr};
 };
 
 struct CachedShader {
@@ -135,11 +136,21 @@ static PFN_ffxDestroyContext g_origDestroyContext = nullptr;
 static PFN_ffxDispatch       g_origDispatch       = nullptr;
 static PFN_ffxQuery          g_origQuery          = nullptr;
 
+// Monolithic single-DLL mode (deployed as amd_fidelityfx_dx12.dll):
+// Routes Upscaler (0x0001xxxx) to FSR 4.1.2 + NoExcuse-SR, and forwards FG/SwapChain/other effects to amd_fidelityfx_dx12.dll.old!
+static bool                  g_monolithicMode     = false;
+static HMODULE               g_hHostOrig          = nullptr;
+static PFN_ffxConfigure      g_hostConfigure      = nullptr;
+static PFN_ffxCreateContext  g_hostCreateContext  = nullptr;
+static PFN_ffxDestroyContext g_hostDestroyContext = nullptr;
+static PFN_ffxDispatch       g_hostDispatch       = nullptr;
+static PFN_ffxQuery          g_hostQuery          = nullptr;
+
 static std::mutex g_initMtx;
 static bool g_initialized = false;
 static bool g_needsAmdExt = false;
 static bool g_hasTurboOdd = false;
-static std::atomic<int>      g_srMode{0}; // 0 = Exact (default, bit-identical v2.0), 1 = Turbo (live toggleable!)
+static std::atomic<int>      g_srMode{0}; // 0 = FSR4+ (default, Exact Hybrid), 1 = FSR4- (Half-Width 12P)
 static std::atomic<uint64_t> g_lastSrDispatchTick{0};
 static std::wstring          g_srIniPath;
 static std::mutex            g_iniMtx;
@@ -153,11 +164,15 @@ static std::atomic<PFN_CreateComputePSO> g_fastOrigCPO{nullptr};
 static std::atomic<PFN_CreateRootSig>    g_fastOrigRootSig{nullptr};
 static std::atomic<PFN_CreatePSO2>       g_fastOrigPO2{nullptr};
 
+// Lock-free dynamic-vtable-safe CommandList hook state (handles amdxc64 per-CL vtables, Reset reuse & NoExcuse-FG chaining!)
 static std::mutex g_clHookMtx;
-static std::unordered_map<void**, ClHookEntry> g_clVtableHooks;
-static std::atomic<void**>         g_fastClVt{nullptr};
-static std::atomic<PFN_ClDispatch> g_fastOrigClDispatch{nullptr};
-static std::atomic<PFN_ClSetPSO>   g_fastOrigClSetPSO{nullptr};
+static constexpr int MAX_CL_VT_OVERRIDES = 32;
+static ClVtOverride g_clVtOverrides[MAX_CL_VT_OVERRIDES];
+static std::atomic<int> g_clVtOverrideCount{0};
+static std::atomic<PFN_ClDispatch> g_primOrigClDispatch{nullptr};
+static std::atomic<PFN_ClSetPSO>   g_primOrigClSetPSO{nullptr};
+static std::unordered_map<void**, std::pair<PFN_ClDispatch, PFN_ClSetPSO>> g_hookedClVts;
+static std::atomic<uint64_t> g_clHookPatchCount{0};
 
 static std::mutex g_ctxMtx;
 static std::unordered_map<void*, ContextInfo> g_ctxInfo;
@@ -189,6 +204,27 @@ static std::wstring getSelfDir() {
         if (pos != std::wstring::npos) return s.substr(0, pos + 1);
     }
     return L"";
+}
+
+static std::wstring getSelfFileNameLower() {
+    wchar_t buf[MAX_PATH] = {};
+    if (g_hSelf && GetModuleFileNameW(g_hSelf, buf, MAX_PATH) > 0) {
+        std::wstring s(buf);
+        size_t pos = s.find_last_of(L"\\/");
+        std::wstring base = (pos != std::wstring::npos) ? s.substr(pos + 1) : s;
+        for (wchar_t& c : base) {
+            if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        return base;
+    }
+    return L"";
+}
+
+static uint64_t getFileSize64(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 }
 
 static std::wstring getLocalCacheDir() {
@@ -227,10 +263,10 @@ static void logMsg(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(logMtx);
     static FILE* fp = nullptr;
     if (!fp) {
-        std::wstring logPath = (g_standaloneMode ? getLocalCacheDir() : getSelfDir()) + L"fsr412_rdna3_opt.log";
+        std::wstring logPath = getLocalCacheDir() + L"fsr412_rdna3_opt.log";
         fp = _wfopen(logPath.c_str(), L"w");
-        if (!fp && !g_standaloneMode) {
-            logPath = getLocalCacheDir() + L"fsr412_rdna3_opt.log";
+        if (!fp) {
+            logPath = getSelfDir() + L"fsr412_rdna3_opt.log";
             fp = _wfopen(logPath.c_str(), L"w");
         }
     }
@@ -280,32 +316,40 @@ static bool parseCacheMemory(const uint8_t* data, size_t len, const char* source
         g_shaderCache[{ e.stockHash, e.stockSize, isModelA, oddVar }] = std::move(cs);
         ++loaded;
     }
-    logMsg("[FSR4-OPT] Loaded %zu optimized shaders from %s (arch=%s, mode=%s).\n",
-        loaded, sourceLabel, g_needsAmdExt ? "RDNA3(WMMA+DP4A)" : "RDNA2(DP4A)",
-        g_hasTurboOdd ? "FSR4+/FSR4-(HalfWidth12P)" : "EXACT");
+    logMsg("[FSR4-OPT] Loaded %zu optimized shaders from %s (backend=%s, modes=%s).\n",
+        loaded, sourceLabel, g_needsAmdExt ? "RDNA3(WMMA+DP4A)" : "Unified-DP4A+FP16(RDNA2/3)",
+        g_hasTurboOdd ? "FSR4+/FSR4-(HalfWidth12P)" : "FSR4+");
     return loaded > 0;
 }
 
-static void loadCacheLocked(const std::wstring& dir) {
-    // 1. Prefer external fsr412_rdna3_opt.bin next to DLL if present (allows easy override)
-    std::wstring binPath = dir + L"fsr412_rdna3_opt.bin";
-    FILE* fp = _wfopen(binPath.c_str(), L"rb");
-    if (fp) {
-        fseek(fp, 0, SEEK_END);
-        long sz = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        if (sz > 0) {
-            std::vector<uint8_t> buf(static_cast<size_t>(sz));
-            if (fread(buf.data(), 1, buf.size(), fp) == buf.size()) {
-                fclose(fp);
-                parseCacheMemory(buf.data(), buf.size(), "fsr412_rdna3_opt.bin");
-                return;
-            }
+static bool tryLoadCacheFile(const std::wstring& path, const char* label) {
+    FILE* fp = _wfopen(path.c_str(), L"rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz > 0) {
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        if (fread(buf.data(), 1, buf.size(), fp) == buf.size()) {
+            fclose(fp);
+            return parseCacheMemory(buf.data(), buf.size(), label);
         }
-        fclose(fp);
     }
+    fclose(fp);
+    return false;
+}
 
-    // 2. Fallback to embedded RCDATA(101) inside single-file standalone DLL
+static void loadCacheLocked(const std::wstring& dir) {
+    // 1. Prefer external fsr412_rdna3_opt.bin next to DLL if present (allows per-game override)
+    if (tryLoadCacheFile(dir + L"fsr412_rdna3_opt.bin", "local fsr412_rdna3_opt.bin")) return;
+
+    // 2. Global shared shader cache in %LOCALAPPDATA%\FSR412_RDNA3_Opt\ (zero per-game duplication!)
+    std::wstring cacheDir = getLocalCacheDir();
+    if (tryLoadCacheFile(cacheDir + L"fsr412_rdna3_opt.bin", "%LOCALAPPDATA%\\FSR412_RDNA3_Opt\\fsr412_rdna3_opt.bin")) return;
+    if (tryLoadCacheFile(cacheDir + L"fsr412_opt_v210_unified.bin", "%LOCALAPPDATA%\\FSR412_RDNA3_Opt\\fsr412_opt_v210_unified.bin")) return;
+    if (tryLoadCacheFile(cacheDir + L"fsr412_opt_v210_unified_rdna2.bin", "%LOCALAPPDATA%\\FSR412_RDNA3_Opt\\fsr412_opt_v210_unified_rdna2.bin")) return;
+
+    // 3. Fallback to embedded RCDATA(101) inside single-file standalone DLL
     const uint8_t* resPtr = nullptr;
     size_t resSize = 0;
     if (getEmbeddedResource(kResIdOptBin, resPtr, resSize)) {
@@ -313,7 +357,7 @@ static void loadCacheLocked(const std::wstring& dir) {
         return;
     }
 
-    logMsg("[FSR4-OPT] No shader cache found (external or embedded); running stock passthrough.\n");
+    logMsg("[FSR4-OPT] No shader cache found (local, global, or embedded); running stock passthrough.\n");
 }
 
 static HMODULE loadEmbeddedOrigDll() {
@@ -364,24 +408,107 @@ static HMODULE loadEmbeddedOrigDll() {
     return LoadLibraryW(targetPath.c_str());
 }
 
+static HMODULE loadGlobalFsr412Core(std::wstring& outPath) {
+    std::wstring cacheDir = getLocalCacheDir();
+    std::wstring corePath = cacheDir + L"fsr412_core.dll";
+    if (getFileSize64(corePath) >= 40ULL * 1024ULL * 1024ULL) {
+        HMODULE hm = LoadLibraryW(corePath.c_str());
+        if (hm) { outPath = corePath; return hm; }
+    }
+    WIN32_FIND_DATAW fd{};
+    std::wstring pat = cacheDir + L"fsr412_orig_*.dll";
+    HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                uint64_t fsz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                if (fsz >= 40ULL * 1024ULL * 1024ULL) {
+                    std::wstring cand = cacheDir + fd.cFileName;
+                    HMODULE hm = LoadLibraryW(cand.c_str());
+                    if (hm) { FindClose(hFind); outPath = cand; return hm; }
+                }
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    return nullptr;
+}
+
 static bool ensureInit() {
     std::lock_guard<std::mutex> lk(g_initMtx);
-    if (g_initialized) return g_hOrig != nullptr;
+    if (g_initialized) return g_hOrig != nullptr || g_hHostOrig != nullptr;
     g_initialized = true;
 
     std::wstring dir = getSelfDir();
-    std::wstring origPath = dir + L"amd_fidelityfx_upscaler_dx12_orig.dll";
-    if (GetFileAttributesW(origPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        g_standaloneMode = false;
-        g_hOrig = LoadLibraryW(origPath.c_str());
-    } else {
-        g_standaloneMode = true;
+    std::wstring selfName = getSelfFileNameLower();
+    g_monolithicMode = (selfName == L"amd_fidelityfx_dx12.dll");
+
+    // In Monolithic mode (amd_fidelityfx_dx12.dll), bind the game's original DLL for non-Upscaler effects (FG/SwapChain/Denoiser)
+    if (g_monolithicMode) {
+        const wchar_t* hostCands[2] = { L"amd_fidelityfx_dx12.dll.old", L"amd_fidelityfx_dx12_orig.dll" };
+        for (const wchar_t* hc : hostCands) {
+            std::wstring hp = dir + hc;
+            if (getFileSize64(hp) > 0) {
+                HMODULE hm = LoadLibraryW(hp.c_str());
+                if (hm && hm != g_hSelf) {
+                    g_hHostOrig          = hm;
+                    g_hostConfigure      = reinterpret_cast<PFN_ffxConfigure>(GetProcAddress(hm, "ffxConfigure"));
+                    g_hostCreateContext  = reinterpret_cast<PFN_ffxCreateContext>(GetProcAddress(hm, "ffxCreateContext"));
+                    g_hostDestroyContext = reinterpret_cast<PFN_ffxDestroyContext>(GetProcAddress(hm, "ffxDestroyContext"));
+                    g_hostDispatch       = reinterpret_cast<PFN_ffxDispatch>(GetProcAddress(hm, "ffxDispatch"));
+                    g_hostQuery          = reinterpret_cast<PFN_ffxQuery>(GetProcAddress(hm, "ffxQuery"));
+                    logMsg("[FSR4-OPT] Monolithic host DLL loaded: %ls -> %p (non-Upscaler effects preserved)\n", hc, hm);
+                    break;
+                }
+            }
+        }
+        if (!g_hHostOrig) {
+            logMsg("[FSR4-OPT] WARNING: Monolithic mode active but amd_fidelityfx_dx12.dll.old not found in game dir!\n");
+        }
+    }
+
+    // Locate Official AMD FSR 4.1.2.4555 Core DLL (~55 MB):
+    //   1) Local *_orig.dll / .dll.old ONLY if >= 40 MB (official 4.1.2.4555; auto-upgrades older 4.1.1 / 4.0.x / 3.1.x!)
+    //   2) Global shared %LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_core.dll (zero per-game duplication!)
+    //   3) Embedded RCDATA(102) for personal standalone single-DLL builds
+    //   4) Any local *_orig.dll / .dll.old fallback (>= 15 MB) so older DLLs never fail to boot
+    std::wstring coreSource;
+    if (!g_monolithicMode) {
+        const wchar_t* localCands[2] = { L"amd_fidelityfx_upscaler_dx12_orig.dll", L"amd_fidelityfx_upscaler_dx12.dll.old" };
+        for (const wchar_t* lc : localCands) {
+            std::wstring lp = dir + lc;
+            if (getFileSize64(lp) >= 40ULL * 1024ULL * 1024ULL) {
+                g_hOrig = LoadLibraryW(lp.c_str());
+                if (g_hOrig) { g_standaloneMode = false; coreSource = lp; break; }
+            }
+        }
+    }
+    if (!g_hOrig) {
+        g_hOrig = loadGlobalFsr412Core(coreSource);
+        if (g_hOrig) g_standaloneMode = true;
+    }
+    if (!g_hOrig) {
         g_hOrig = loadEmbeddedOrigDll();
+        if (g_hOrig) { g_standaloneMode = true; coreSource = L"embedded RCDATA(102)"; }
+    }
+    if (!g_hOrig && !g_monolithicMode) {
+        const wchar_t* localCands[2] = { L"amd_fidelityfx_upscaler_dx12_orig.dll", L"amd_fidelityfx_upscaler_dx12.dll.old" };
+        for (const wchar_t* lc : localCands) {
+            std::wstring lp = dir + lc;
+            if (getFileSize64(lp) >= 15ULL * 1024ULL * 1024ULL) {
+                g_hOrig = LoadLibraryW(lp.c_str());
+                if (g_hOrig) { g_standaloneMode = false; coreSource = lp; break; }
+            }
+        }
+    }
+    if (!g_hOrig && g_monolithicMode && g_hHostOrig) {
+        g_hOrig = g_hHostOrig;
+        coreSource = L"monolithic host fallback";
     }
 
     if (!g_hOrig) {
-        logMsg("[FSR4-OPT] ERROR: Could not load original FSR 4.1.2 DLL (standalone=%d, err=%lu)\n",
-            (int)g_standaloneMode, GetLastError());
+        logMsg("[FSR4-OPT] ERROR: Could not load official FSR 4.1.2 core DLL (monolithic=%d, err=%lu)\n",
+            (int)g_monolithicMode, GetLastError());
         return false;
     }
 
@@ -403,6 +530,10 @@ static bool ensureInit() {
     } else {
         g_srMode.store(0, std::memory_order_release);
     }
+    logMsg("[FSR4-OPT] NoExcuse-SR v2.1.1 initialized (layout=%s, core=%ls, activeMode=%s).\n",
+        g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
+        coreSource.c_str(),
+        (g_srMode.load(std::memory_order_relaxed) == 1) ? "FSR4- (Half-Width 12P)" : "FSR4+ (Exact Hybrid)");
     return true;
 }
 
@@ -796,23 +927,33 @@ static void hookDevice(ID3D12Device* dev) {
 }
 
 static inline PFN_ClDispatch getOrigClDispatch(void* clObj) {
-    void** vt = *reinterpret_cast<void***>(clObj);
-    if (vt == g_fastClVt.load(std::memory_order_acquire)) {
-        return g_fastOrigClDispatch.load(std::memory_order_relaxed);
+    auto fn = g_primOrigClDispatch.load(std::memory_order_acquire);
+    const int ovCnt = g_clVtOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *reinterpret_cast<void***>(clObj);
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_clVtOverrides[i].vt == vt) {
+                return g_clVtOverrides[i].origDispatch.load(std::memory_order_acquire);
+            }
+        }
     }
-    std::lock_guard<std::mutex> lk(g_clHookMtx);
-    auto it = g_clVtableHooks.find(vt);
-    return (it != g_clVtableHooks.end()) ? it->second.origDispatch : nullptr;
+    return fn;
 }
 
 static inline PFN_ClSetPSO getOrigClSetPSO(void* clObj) {
-    void** vt = *reinterpret_cast<void***>(clObj);
-    if (vt == g_fastClVt.load(std::memory_order_acquire)) {
-        return g_fastOrigClSetPSO.load(std::memory_order_relaxed);
+    auto fn = g_primOrigClSetPSO.load(std::memory_order_acquire);
+    const int ovCnt = g_clVtOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *reinterpret_cast<void***>(clObj);
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_clVtOverrides[i].vt == vt) {
+                return g_clVtOverrides[i].origSetPSO.load(std::memory_order_acquire);
+            }
+        }
     }
-    std::lock_guard<std::mutex> lk(g_clHookMtx);
-    auto it = g_clVtableHooks.find(vt);
-    return (it != g_clVtableHooks.end()) ? it->second.origSetPSO : nullptr;
+    return fn;
 }
 
 static void STDMETHODCALLTYPE hkClSetPSO(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
@@ -854,24 +995,104 @@ static void STDMETHODCALLTYPE hkClDispatch(ID3D12GraphicsCommandList* cl, UINT x
 static void hookCmdList(ID3D12GraphicsCommandList* cl) {
     if (!cl || !g_hasTurboOdd) return;
     void** vt = *reinterpret_cast<void***>(cl);
-    if (vt == g_fastClVt.load(std::memory_order_acquire)) return;
+    if (!vt) return;
+
+    // 1. Lock-free live slot check (zero VirtualProtect, zero mutex; catches dynamic vtable reuse & Reset swaps!)
+    auto curDisp = reinterpret_cast<PFN_ClDispatch>(vt[14]);
+    auto curPso  = reinterpret_cast<PFN_ClSetPSO>(vt[25]);
+    if (curDisp == &hkClDispatch && curPso == &hkClSetPSO) return;
+    if (curDisp == &hkClDispatch || curPso == &hkClSetPSO) return;
+    if (!curDisp || !curPso) return;
+
     std::lock_guard<std::mutex> lk(g_clHookMtx);
-    if (g_clVtableHooks.find(vt) != g_clVtableHooks.end()) return;
+    curDisp = reinterpret_cast<PFN_ClDispatch>(vt[14]);
+    curPso  = reinterpret_cast<PFN_ClSetPSO>(vt[25]);
+    if (curDisp == &hkClDispatch || curPso == &hkClSetPSO || !curDisp || !curPso) return;
+
+    // If we already hooked this vt earlier and its slots now point to ANOTHER wrapper (e.g. NoExcuse-FG / Steam / RTSS)
+    // rather than the raw D3D12 functions we originally saved, our hook is STILL live underneath -> never double-hook!
+    auto hit = g_hookedClVts.find(vt);
+    if (hit != g_hookedClVts.end()) {
+        if (curDisp != hit->second.first || curPso != hit->second.second) {
+            return;
+        }
+    }
+
+    auto primDisp = g_primOrigClDispatch.load(std::memory_order_relaxed);
+    auto primPso  = g_primOrigClSetPSO.load(std::memory_order_relaxed);
+    const int ovCnt = g_clVtOverrideCount.load(std::memory_order_relaxed);
+    bool isSharedFn = false;
+
+    if (!primDisp || !primPso) {
+        g_primOrigClDispatch.store(curDisp, std::memory_order_release);
+        g_primOrigClSetPSO.store(curPso, std::memory_order_release);
+        isSharedFn = true;
+    } else if (curDisp == primDisp && curPso == primPso) {
+        isSharedFn = true;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_clVtOverrides[i].vt == vt) {
+                g_clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
+                g_clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                break;
+            }
+        }
+    } else {
+        int found = -1;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_clVtOverrides[i].vt == vt) {
+                g_clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
+                g_clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (ovCnt >= MAX_CL_VT_OVERRIDES) {
+                logMsg("[FSR4-OPT] WARNING: CL hook override table full (vt=%p disp=%p pso=%p)\n",
+                    vt, reinterpret_cast<void*>(curDisp), reinterpret_cast<void*>(curPso));
+                return;
+            }
+            g_clVtOverrides[ovCnt].vt = vt;
+            g_clVtOverrides[ovCnt].origDispatch.store(curDisp, std::memory_order_release);
+            g_clVtOverrides[ovCnt].origSetPSO.store(curPso, std::memory_order_release);
+            g_clVtOverrideCount.store(ovCnt + 1, std::memory_order_release);
+        }
+    }
 
     DWORD oldP = 0;
-    if (!VirtualProtect(vt, 30 * sizeof(void*), PAGE_READWRITE, &oldP)) return;
-    ClHookEntry entry{};
-    entry.origDispatch = reinterpret_cast<PFN_ClDispatch>(vt[14]);
-    entry.origSetPSO   = reinterpret_cast<PFN_ClSetPSO>(vt[25]);
-    g_clVtableHooks[vt] = entry;
-    if (g_fastClVt.load(std::memory_order_relaxed) == nullptr) {
-        g_fastOrigClDispatch.store(entry.origDispatch, std::memory_order_relaxed);
-        g_fastOrigClSetPSO.store(entry.origSetPSO, std::memory_order_relaxed);
-        g_fastClVt.store(vt, std::memory_order_release);
-    }
+    if (!VirtualProtect(&vt[14], 16 * sizeof(void*), PAGE_READWRITE, &oldP)) return;
     InterlockedExchangePointer(&vt[14], reinterpret_cast<void*>(hkClDispatch));
     InterlockedExchangePointer(&vt[25], reinterpret_cast<void*>(hkClSetPSO));
-    VirtualProtect(vt, 30 * sizeof(void*), oldP, &oldP);
+    if (oldP != PAGE_READWRITE) {
+        VirtualProtect(&vt[14], 16 * sizeof(void*), oldP, &oldP);
+    }
+
+    g_hookedClVts[vt] = { curDisp, curPso };
+    const uint64_t patchNum = g_clHookPatchCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (patchNum <= 8 || !isSharedFn) {
+        logMsg("[FSR4-OPT] Installed lock-free CL hook #%llu (vt=%p sharedFn=%d overrides=%d)\n",
+            static_cast<unsigned long long>(patchNum), vt, isSharedFn ? 1 : 0,
+            g_clVtOverrideCount.load(std::memory_order_relaxed));
+    }
+}
+
+static inline bool isUpscaleType(uint64_t t) {
+    return (t & 0xFFFF0000ULL) == 0x00010000ULL;
+}
+
+static bool isUpscaleChain(const ffxApiHeader* h) {
+    for (int depth = 0; h != nullptr && depth < 16; h = h->pNext, ++depth) {
+        if (isUpscaleType(h->type)) return true;
+    }
+    return false;
+}
+
+static bool isSrContext(ffxContext* context) {
+    if (!context || !*context) return false;
+    void* p = *context;
+    if (p == g_fastCtx.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lk(g_ctxMtx);
+    return g_ctxInfo.find(p) != g_ctxInfo.end();
 }
 
 extern "C" {
@@ -882,27 +1103,68 @@ int NoExcuseSR_SetMode(int mode);
 int NoExcuseSR_IsActive();
 
 ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) {
-    if (!ensureInit() || !g_origConfigure) return 1;
-    return g_origConfigure(context, desc);
+    if (!ensureInit()) return 1;
+    if (g_monolithicMode) {
+        if (desc && desc->type == FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG) {
+            uint64_t effId = reinterpret_cast<const ffxConfigureDescGlobalDebug*>(desc)->effectId;
+            if (effId == 0ULL) {
+                ffxReturnCode_t r1 = g_hostConfigure ? g_hostConfigure(context, desc) : 0;
+                ffxReturnCode_t r2 = g_origConfigure ? g_origConfigure(context, desc) : 0;
+                return (r2 == 0) ? r1 : r2;
+            }
+            if (!isUpscaleType(effId)) {
+                return g_hostConfigure ? g_hostConfigure(context, desc) : 1;
+            }
+        } else if (!isUpscaleChain(desc) && !isSrContext(context)) {
+            return g_hostConfigure ? g_hostConfigure(context, desc) : 1;
+        }
+    }
+    return g_origConfigure ? g_origConfigure(context, desc) : 1;
 }
 
 ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* memCb) {
-    if (!ensureInit() || !g_origCreateContext) return 1;
+    if (!ensureInit()) return 1;
+    if (g_monolithicMode && !isUpscaleChain(desc)) {
+        return g_hostCreateContext ? g_hostCreateContext(context, desc, memCb) : 1;
+    }
+    if (!g_origCreateContext) return 1;
 
     ID3D12Device* dev = nullptr;
     uint32_t maxRw = 0, maxRh = 0, maxUw = 0, maxUh = 0;
     bool isDrs = false;
     bool isHdr = false;
+    bool hasOverrideVer = false;
+    ffxCreateContextDescUpscale upCopy{};
+    ffxCreateBackendDX12Desc    bkCopy{};
+    bool hasUp = false, hasBk = false, hasUnknownNode = false;
     for (ffxApiHeader* h = desc; h != nullptr; h = h->pNext) {
         if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12) {
-            dev = reinterpret_cast<ffxCreateBackendDX12Desc*>(h)->device;
+            bkCopy = *reinterpret_cast<ffxCreateBackendDX12Desc*>(h);
+            dev = bkCopy.device;
+            hasBk = true;
         } else if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) {
-            auto* up = reinterpret_cast<ffxCreateContextDescUpscale*>(h);
-            maxRw = up->maxRenderSize.width;  maxRh = up->maxRenderSize.height;
-            maxUw = up->maxUpscaleSize.width; maxUh = up->maxUpscaleSize.height;
-            isDrs = (up->flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
-            isHdr = (up->flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0 &&
-                    (up->flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) == 0;
+            upCopy = *reinterpret_cast<ffxCreateContextDescUpscale*>(h);
+            maxRw = upCopy.maxRenderSize.width;  maxRh = upCopy.maxRenderSize.height;
+            maxUw = upCopy.maxUpscaleSize.width; maxUh = upCopy.maxUpscaleSize.height;
+            isDrs = (upCopy.flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
+            isHdr = (upCopy.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0 &&
+                    (upCopy.flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) == 0;
+            hasUp = true;
+        } else if (h->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION) {
+            hasOverrideVer = true;
+        } else {
+            hasUnknownNode = true;
+        }
+    }
+    // Strip legacy FSR 3.1.x OVERRIDE_VERSION nodes so fsr412_core.dll automatically upgrades monolithic/older games to FSR 4.1.2!
+    ffxCreateContextDescHeader* effectiveDesc = desc;
+    if (hasOverrideVer) {
+        if (desc && desc->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION && desc->pNext) {
+            effectiveDesc = desc->pNext;
+        } else if (hasUp && hasBk && !hasUnknownNode) {
+            upCopy.header.pNext = &bkCopy.header;
+            bkCopy.header.pNext = nullptr;
+            effectiveDesc = &upCopy.header;
         }
     }
     if (dev) {
@@ -924,7 +1186,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
     t_forceStock = false;
     t_useModelA = isUltraPerfRatio(maxRw, maxRh, maxUw, maxUh);
     t_newTurbo = {};
-    ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+    ffxReturnCode_t rc = g_origCreateContext(context, effectiveDesc, memCb);
+    if (rc != 0 && effectiveDesc != desc) {
+        rc = g_origCreateContext(context, desc, memCb);
+    }
     int patched = t_patchedCount;
     int missed = t_missedCount;
     int fallback = t_fallbackCount;
@@ -968,15 +1233,20 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
         createdTurbo.releaseOwned();
     }
     if (rc == 0 && patched > 0) {
-        logMsg("[FSR4-OPT] ffxCreateContext succeeded: patched %d optimized shaders (arch=%s, model=%s, mode=%s, 0 missed).\n",
-            patched, g_needsAmdExt ? "RDNA3" : "RDNA2", t_useModelA ? "A-3x" : "B",
-            g_hasTurboOdd ? "TURBO" : "EXACT");
+        const bool isMinus = g_hasTurboOdd && (g_srMode.load(std::memory_order_acquire) == 1);
+        logMsg("[FSR4-OPT] ffxCreateContext succeeded: patched %d optimized shaders (backend=%s, model=%s, activeMode=%s, 0 missed).\n",
+            patched, g_needsAmdExt ? "WMMA+DP4A" : "Unified-DP4A+FP16", t_useModelA ? "A-3x" : "B",
+            isMinus ? "FSR4-" : "FSR4+");
     }
     return rc;
 }
 
 ffxReturnCode_t ffxDestroyContext(ffxContext* context, const ffxAllocationCallbacks* memCb) {
-    if (!ensureInit() || !g_origDestroyContext) return 1;
+    if (!ensureInit()) return 1;
+    if (g_monolithicMode && (!context || !*context || !isSrContext(context))) {
+        return g_hostDestroyContext ? g_hostDestroyContext(context, memCb) : 1;
+    }
+    if (!g_origDestroyContext) return 1;
     if (context && *context) {
         std::lock_guard<std::mutex> lk(g_ctxMtx);
         auto it = g_ctxInfo.find(*context);
@@ -995,7 +1265,15 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const ffxAllocationCallba
 }
 
 ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc) {
-    if (!ensureInit() || !g_origDispatch) return 1;
+    // Fast lock-free routing for Monolithic mode non-Upscaler dispatches (FG/SwapChain/Denoiser)
+    if (g_monolithicMode && desc && !isUpscaleChain(desc) && !isSrContext(context)) {
+        if (g_hostDispatch) return g_hostDispatch(context, desc);
+    }
+    if (!ensureInit()) return 1;
+    if (g_monolithicMode && !isUpscaleChain(desc) && !isSrContext(context)) {
+        return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
+    }
+    if (!g_origDispatch) return 1;
     uint32_t rw = 0, rh = 0, uw = 0, uh = 0;
     bool ddReset = false;
     bool ddPq = false;
@@ -1041,7 +1319,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
             if (it != g_ctxInfo.end()) {
                 ContextInfo& cref = it->second;
                 // Zero-sawtooth Half-Width Full 12-Pass U-Net FSR4-: runs ALL 12 U-Net passes at W2/2 x H2 EVERY frame!
-                if (!cref.stockOnly && cref.turbo.nSwaps > 0 && cref.turbo.nSkips > 0) {
+                if (!cref.stockOnly && cref.turbo.nSwaps > 0) {
                     runOdd = true;
                     t_activeTurbo = cref.turbo;
                 }
@@ -1091,9 +1369,10 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
         }
     }
     if (rc == 0 && (patched > 0 || missed > 0)) {
-        logMsg("[FSR4-OPT] ffxDispatch lazy-init: patched %d optimized shaders (arch=%s, model=%s, mode=%s, %d missed).\n",
-            patched, g_needsAmdExt ? "RDNA3" : "RDNA2", useA ? "A-3x" : "B",
-            g_hasTurboOdd ? "TURBO" : "EXACT", missed);
+        const bool isMinus = g_hasTurboOdd && (g_srMode.load(std::memory_order_acquire) == 1);
+        logMsg("[FSR4-OPT] ffxDispatch lazy-init: patched %d optimized shaders (backend=%s, model=%s, activeMode=%s, swaps=%u, skips=%u, %d missed).\n",
+            patched, g_needsAmdExt ? "WMMA+DP4A" : "Unified-DP4A+FP16", useA ? "A-3x" : "B",
+            isMinus ? "FSR4-" : "FSR4+", lazyTurbo.nSwaps, lazyTurbo.nSkips, missed);
     }
     if (rc == 0) {
         sr_ov::StandaloneOverlay::instance().onDispatchTick();
@@ -1102,8 +1381,22 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
 }
 
 ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) {
-    if (!ensureInit() || !g_origQuery) return 1;
-    return g_origQuery(context, desc);
+    if (!ensureInit()) return 1;
+    if (g_monolithicMode) {
+        bool routeToSr = false;
+        if (desc && desc->type == FFX_API_QUERY_DESC_TYPE_GET_VERSIONS) {
+            uint64_t createType = reinterpret_cast<const ffxQueryDescGetVersions*>(desc)->createDescType;
+            routeToSr = isUpscaleType(createType) || (desc->pNext && isUpscaleChain(desc->pNext));
+        } else if (desc && desc->type == FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION) {
+            routeToSr = isSrContext(context) || (desc->pNext && isUpscaleChain(desc->pNext));
+        } else {
+            routeToSr = isUpscaleChain(desc) || isSrContext(context);
+        }
+        if (!routeToSr) {
+            return g_hostQuery ? g_hostQuery(context, desc) : 1;
+        }
+    }
+    return g_origQuery ? g_origQuery(context, desc) : 1;
 }
 
 // Interop C API for live in-game Exact <-> Turbo toggling (used by both NoExcuse-FG unified menu & standalone SR overlay)

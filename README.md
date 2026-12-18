@@ -1,12 +1,12 @@
-# NoExcuse-SR v2.1.0
+# NoExcuse-SR v2.1.1
 
 Hybrid FP16+INT8 (`FSR4+`) and Flat Half-Width 12-Pass U-Net (`FSR4-`) Super Resolution for AMD RDNA 3 (RX 7000 / `gfx11xx`) and RDNA 2 (RX 6000 / `gfx103x`).
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-sr?label=Release&color=ff429e)](https://github.com/versodv/noexcuse-sr/releases/latest)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
-[![NoExcuse-FG Compatible](https://img.shields.io/badge/NoExcuse--FG-v1.5.7.2%2B%20Unified%20Menu-00d4ff)](https://github.com/versodv/noexcuse-fg)
+[![NoExcuse-FG Compatible](https://img.shields.io/badge/NoExcuse--FG-v1.5.7.4%2B%20Unified%20Menu-00d4ff)](https://github.com/versodv/noexcuse-fg)
 
-NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy. Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching and automatic single-menu integration with [NoExcuse-FG v1.5.7.2+](https://github.com/versodv/noexcuse-fg).
+NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy (supporting both **Modular** `amd_fidelityfx_upscaler_dx12.dll` and **Monolithic** single-DLL `amd_fidelityfx_dx12.dll` games). Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) into a shared PC cache (`%LOCALAPPDATA%\FSR412_RDNA3_Opt\`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching and automatic single-menu integration with [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg).
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do not use NoExcuse-SR in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -29,12 +29,12 @@ NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX D
 *Note on `720p Quality`: At very low output resolution (1280×720), fixed pass overhead makes `FSR4+` slightly slower than Stock (0.563 vs 0.545 ms, +3.2% time), while `FSR4-` still cuts GPU time by −14.6% (0.465 ms). All 1080p–4K modes are faster in both `FSR4+` and `FSR4-`.*
 
 ### Coexistence with NoExcuse-FG
-- **With [NoExcuse-FG v1.5.7.2+](https://github.com/versodv/noexcuse-fg/releases/latest):** NoExcuse-SR detects `NoExcuseFG_HasMenu` automatically, hides its standalone overlay, and exposes a single `SR Mode: [FSR4+] [FSR4-]` row inside NoExcuse-FG's `[Home]` menu.
+- **With [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg/releases/latest):** NoExcuse-SR detects `NoExcuseFG_HasMenu` automatically, hides its standalone overlay, and exposes a single `SR Mode: [FSR4+] [FSR4-]` row inside NoExcuse-FG's `[Home]` menu (for both Modular and Monolithic games).
 - **Standalone (NoExcuse-SR only):** Press `Home` to open the post-DWM `UpdateLayeredWindow` menu (0.000 ms GPU, 0 DXGI/D3D12 hooks — unaffected by game motion blur, bloom, ACES tonemapping, or HDR10 PQ). Selections persist in `noexcuse_sr.ini`.
 
 ---
 
-## Verified Live RX 7800 XT Benchmarks (v2.1.0)
+## Verified Live RX 7800 XT Benchmarks (v2.1.0 – v2.1.1)
 
 ### 1. Image Fidelity vs Exact RDNA 4 FP8 Ground Truth (7 Scenes)
 Measured live on RX 7800 XT (`verify_gpu_all7.exe` / `verify_perf_up_gpu.exe`, Frame 2) across 3 standard + 4 unseen out-of-distribution scenes (500× Flash HDR, high-frequency Moire, Dark Fog, Sunset):
@@ -82,11 +82,12 @@ Measured live on the same DX12 command list (`bench_sr_fg_combined.exe`, 20 warm
 
 ## Quick Install (From GitHub Releases)
 
-1. Download `noexcuse-sr-v2.1.0-release.zip` from [Releases](https://github.com/versodv/noexcuse-sr/releases/latest) and extract it.
-2. Run `install_game.bat` and enter your game's binary folder (e.g. `D:\Cyberpunk2077\bin\x64`).
-   - If your game ships an older FSR 4.1.1 DLL, pass your local official `4.1.2.4555` DLL via:
-     `powershell -ExecutionPolicy Bypass -File .\install_game.ps1 -GameDir "<game_dir>" -OfficialDll "<path\to\4.1.2.4555\amd_fidelityfx_upscaler_dx12.dll>"`
-3. *(Optional)* Install [NoExcuse-FG v1.5.7.2+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder to control both Multi-Frame Generation and `FSR4+ / FSR4-` from a single `[Home]` menu.
+1. Download `noexcuse-sr-v2.1.1-release.zip` from [Releases](https://github.com/versodv/noexcuse-sr/releases/latest) and extract it.
+2. Double-click `install_game.bat` (or drag and drop your game folder onto it):
+   - **Automatic PC Setup (one-time):** Automatically locates your official AMD FSR `4.1.2.4555` DLL (or downloads the official AMD FidelityFX SDK v2.4.0 with 1 click), reuses `dxc.exe` if already present, and builds the shared 384-shader cache once into `%LOCALAPPDATA%\FSR412_RDNA3_Opt\` (zero per-game 70 MB duplication).
+   - **Universal Game Auto-Discovery:** Detects installed FSR games across Steam, Epic, GOG, Xbox, EA, Ubisoft, Battle.net, and common folders (or accepts any manual folder). Supports **Modular** (`amd_fidelityfx_upscaler_dx12.dll`), **Monolithic single-DLL** (`amd_fidelityfx_dx12.dll` — upgrades FSR 3.1 Upscaler to FSR 4.1.2 while preserving FG/SwapChain/Denoiser), and **FFX Loader** layouts with automatic UAC elevation for `Program Files`.
+   - Restore original files cleanly anytime using `uninstall_game.bat`.
+3. *(Optional)* Install [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder to control both Multi-Frame Generation and `FSR4+ / FSR4-` from a single `[Home]` menu.
 4. Launch your game and press `Home` to switch `FSR4+` ↔ `FSR4-` live.
 
 ---
@@ -112,13 +113,13 @@ This produces `dist\amd_fidelityfx_upscaler_dx12.dll` and `dist\fsr412_rdna3_opt
 ## Repository Layout
 - `src/noexcuse_fp8_gen.h` — RDNA 4 FP8 Model A/B locator, calibrator, Q3 MSE quantizer, FP16 `dot2add` + 9.1 KB `half3` LDS `postpass`, and `FSR4+` / Half-Width `FSR4-` HLSL generators.
 - `src/fsr412_transpiler.cpp` — Dual-bucket, dual-model 384-shader unified transpiler (`--turbo`).
-- `src/proxy_dll.cpp` & `src/proxy_dll.def` — Lock-free proxy DLL with atomic rollback protection, live `FSR4+`/`FSR4-` switcher, and `NoExcuseSR_*` interop C ABI.
+- `src/proxy_dll.cpp`, `src/proxy_dll.def` & `src/version.rc` — Lock-free Modular + Monolithic proxy DLL (`FileVersion 4.1.2.4555`, `ProductVersion 2.1.1`) with atomic rollback protection, dynamic CL vtable-reset-safe `FSR4+`/`FSR4-` switching, shared `%LOCALAPPDATA%` cache, and `NoExcuseSR_*` interop C ABI.
 - `src/sr_overlay.h` — Zero-hook post-DWM `UpdateLayeredWindow` standalone `[Home]` overlay (auto-yields to `NoExcuseFG_HasMenu`).
 - `src/cache_format.h` — `F4R3` v2 binary cache format (`FNV-1a64`, `FLAG_MODEL_A`, `FLAG_TURBO_ODD_VARIANT`, `FLAG_TURBO_HALF_X`).
 - `src/pack_single_dll.cpp` — Optional local personal single-DLL packer.
 - `shaders/prepass_opt.hlsl` — Wave64 + 4 KB LDS prepass template (`LINEAR`, `NON_LINEAR`, `sRGB`, `PQ`).
 - `third_party/ffx_sdk/` — Official MIT-licensed AMD FidelityFX SDK C headers.
-- `scripts/build.ps1` & `scripts/install_game.ps1` — Portable build and local game installer scripts.
+- `scripts/build.ps1`, `scripts/install_game.ps1`, `scripts/install_game.bat`, `scripts/uninstall_game.bat` — Portable build, universal 1-click installer, and clean uninstaller scripts.
 
 ---
 

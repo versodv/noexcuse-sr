@@ -1,75 +1,57 @@
-# NoExcuse-SR __TAG__ — `FSR4+` & Flat Half-Width 12-Pass `FSR4-` + Unified NoExcuse-FG Menu
+# NoExcuse-SR __TAG__ — Lock-Free `FSR4+`/`FSR4-` Switching, Monolithic Single-DLL Support & Universal 1-Click Installer
 
-NoExcuse-SR __TAG__ introduces live in-game `FSR4+` ↔ `FSR4-` switching, a zero-sawtooth Half-Width (2×1) full 12-pass RDNA 4 FP8 U-Net performance mode (cutting upscaler GPU time by **−32% to −41%** at 1080p–4K, or 1.48×–1.69× upscaler throughput), a zero-hook post-DWM `[Home]` overlay, and seamless single-menu integration with [NoExcuse-FG v1.5.7.2+](https://github.com/versodv/noexcuse-fg/releases/latest).
+NoExcuse-SR __TAG__ fixes live `FSR4+` ↔ `FSR4-` switching under AMD dynamic CommandList vtable resets, adds **Monolithic single-DLL (`amd_fidelityfx_dx12.dll`)** support so legacy FSR 3.1 single-DLL games upgrade cleanly to FSR 4.1.2 without losing Frame Generation, and brings NoExcuse-FG's universal auto-discovery installer, shared `%LOCALAPPDATA%` cache, and 1-click `uninstall_game.bat` to NoExcuse-SR.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do not use NoExcuse-SR in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
 
 > [!IMPORTANT]
-> **Zero Proprietary AMD Blobs:** This release archive contains only local build/install tools and the lock-free proxy DLL. On first run, `install_game.bat` compiles all 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) locally from your own official AMD FSR Super Resolution DLL (`amd_fidelityfx_upscaler_dx12.dll`, version `4.1.2.4555`).
+> **Zero Proprietary AMD Blobs:** This release archive contains only local build/install tools and the lock-free proxy DLL. On first run, `install_game.bat` locates your official AMD FSR `4.1.2.4555` DLL (or downloads the official AMD FidelityFX SDK v2.4.0 with 1 click) and compiles all 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) locally once into `%LOCALAPPDATA%\FSR412_RDNA3_Opt\`.
 
 > [!NOTE]
-> **Hardware Verification Status:** All latency and PSNR figures below were measured on **RDNA 3 (RX 7800 XT)**. The RDNA 2 (`RX 6000`) backend is implemented and dispatch-layout verified, but has not yet been benchmarked on physical RDNA 2 hardware.
+> **Upgrading from v2.1.0:** Existing `v2.1.0` 384-shader caches are 100% compatible and reused automatically with zero shader recompilation wait. For unified `[Home]` menu support on Monolithic single-DLL games, pair with [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg/releases/latest).
 
 ---
 
-## What's New in __TAG__
+## What's New in __TAG__ (vs v2.1.0)
 
-### 1. Live In-Game `FSR4+` / `FSR4-` Modes (No Restart)
-- **`FSR4+` (Default — Higher Fidelity than Stock + Lower GPU Time at 1080p–4K):**
-  - Bit-identical to v2.0.0 Hybrid FP16+INT8 quality (41.06 dB Quality / +1.31 dB, 41.36 dB Performance / +1.89 dB, 36.99 dB Ultra Performance / +0.11 dB, MaxErr −22.4%).
-  - Lock-free fast path (0 CommandList hooks, 0 mutexes) plus `Dot16x4` ILP scheduling in `pass7/8/9`. *(At 720p Quality, fixed pass overhead adds +0.018 ms vs Stock; 1080p–4K modes reduce GPU time by −11.8% to −20.0%.)*
-- **`FSR4-` (Performance Mode — −32% to −41% GPU Time at 1080p–4K, Zero Sawtooth):**
-  - Runs all 12 AMD RDNA 4 FP8 U-Net passes (1/2, 1/4, 1/8 multi-scale disocclusion rejection) on every frame at half horizontal width (`W2/2 × H2`, LDS 32-thread 2×1 `AvgPool` in `prepass:HW` + 3:1 horizontal bilinear upsample in `postpass:HW`, skipping all 13 `*_post` padding passes via internal `safeBounds`).
-  - Completely flat frametimes (0.006 ms Even/Odd delta) with zero 1-frame temporal feature lag.
+### 1. Lock-Free `FSR4+` ↔ `FSR4-` Switching & Dynamic CommandList Vtable Safety (`src/proxy_dll.cpp`)
+- **Zero-Mutex CommandList Hook (`hkClDispatch` / `hkClSetPSO`):** Replaced the per-dispatch mutex lookup with a lock-free live-slot-checked hook (`g_primOrigClDispatch/SetPSO` + `g_clVtOverrides` + `g_hookedClVts`). Automatically re-hooks if `amdxc64.dll` resets CommandList vtables mid-session while never double-hooking over `NoExcuse-FG`, Steam, or RTSS.
+- **Relaxed `FSR4-` Activation Guard & Accurate Diagnostics:** Fixed the `FSR4-` activation guard (`nSwaps > 0`), fixed startup/lazy-init logs so `activeMode=FSR4+` / `FSR4-` and `backend=Unified-DP4A+FP16(RDNA2/3)` are always accurately reported, and ensured logs always write cleanly to `%LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_rdna3_opt.log` even when the game lives in protected `Program Files`.
 
-### 2. Unified NoExcuse-FG v1.5.7.2+ Single Menu & Zero-Hook Standalone `[Home]` Menu
-- **With [NoExcuse-FG v1.5.7.2+](https://github.com/versodv/noexcuse-fg/releases/latest):** Detects `NoExcuseFG_HasMenu`, suppresses the standalone SR menu, and adds a single `SR Mode: [FSR4+] [FSR4-]` row inside NoExcuse-FG's `[Home]` overlay (persisted in `noexcuse_sr.ini`).
-- **Standalone (NoExcuse-SR only):** Press `Home` for a post-DWM `UpdateLayeredWindow` menu (0.000 ms GPU, 0 DXGI/D3D12 hooks — immune to motion blur, bloom, ACES tonemapping, and HDR10 PQ shifts).
+### 2. Monolithic Single-DLL (`amd_fidelityfx_dx12.dll`) Support & Shared Global Cache
+- **Seamless Single-DLL Upgrade (`amd_fidelityfx_dx12.dll`):** Automatically detects when deployed as `amd_fidelityfx_dx12.dll`, routes Upscaler (`0x0001xxxx`) queries/contexts/dispatches to FSR 4.1.2 (stripping legacy `FFX_API_DESC_TYPE_OVERRIDE_VERSION` nodes), and transparently forwards Frame Generation / SwapChain / Denoiser (`0x0002xxxx` / `0x0003xxxx`) to `amd_fidelityfx_dx12.dll.old`.
+- **Shared `%LOCALAPPDATA%\FSR412_RDNA3_Opt\` Cache:** Stores `fsr412_core.dll` and `fsr412_rdna3_opt.bin` once per PC — zero 70 MB duplication in every game folder.
+- **Embedded Version Metadata (`src/version.rc`):** Stamped `FileVersion=4.1.2.4555`, `ProductName="NoExcuse-SR (noexcuse-sr)"`, `ProductVersion=2.1.1` so game engines and installers cleanly identify the proxy.
+
+### 3. Universal 1-Click Installer & Uninstaller (`install_game.bat`, `install_game.ps1`, `uninstall_game.bat`)
+- **9-Source Automatic Game Discovery:** Scans Steam, Epic, GOG, Xbox, EA, Ubisoft, Battle.net, Riot, and common install folders (with strict exclusions) and supports drag-and-drop or manual paths.
+- **Automatic UAC Elevation & 1-Click Official SDK Setup:** Self-elevates for `Program Files`, reuses `dxc.exe` from `%LOCALAPPDATA%\RDNA3-MLFG\dxc` when present, supports **Modular**, **Monolithic**, and **FFX Loader** layouts, and includes `uninstall_game.bat` to restore original backups cleanly.
 
 ---
 
-## Verified Live RX 7800 XT Benchmarks (__TAG__)
+## Verification Summary (__TAG__, Live RX 7800 XT)
 
-### 1. Standalone Upscaler GPU Time (`verify_turbo_gpu.exe`, 30 warm + 60 meas)
-| Mode | Stock 4.1.2 | `FSR4+` | `FSR4+` Time | `FSR4-` (HW-12P) | `FSR4-` Time (Throughput) | `FSR4-` Even / Odd |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 720p Quality | 0.545 ms | 0.563 ms | +3.2% | 0.465 ms | **−14.6%** (1.17×) | 0.466 / 0.466 ms |
-| 1080p Native AA | 1.038 ms | 0.857 ms | **−17.4%** | 0.701 ms | **−32.4%** (1.48×) | 0.658 / 0.654 ms |
-| 1080p Quality | 0.954 ms | 0.842 ms | **−11.8%** | 0.683 ms | **−28.4%** (1.40×) | 0.638 / 0.643 ms |
-| 1440p Native AA | 1.819 ms | 1.486 ms | **−18.3%** | 1.079 ms | **−40.7%** (1.69×) | 1.069 / 1.066 ms |
-| 1440p Quality | 1.670 ms | 1.439 ms | **−13.8%** | 1.030 ms | **−38.3%** (1.62×) | 1.031 / 1.023 ms |
-| 1440p Balanced | 1.653 ms | 1.419 ms | **−14.2%** | 1.032 ms | **−37.6%** (1.60×) | 1.028 / 1.024 ms |
-| 1440p Performance | 1.635 ms | 1.415 ms | **−13.4%** | 1.024 ms | **−37.4%** (1.60×) | 1.020 / 1.026 ms |
-| UW 3440×1440 Q | 2.394 ms | 1.920 ms | **−19.8%** | 1.417 ms | **−40.8%** (1.69×) | 1.408 / 1.414 ms |
-| 4K Performance | 3.709 ms | 2.967 ms | **−20.0%** | 2.194 ms | **−40.9%** (1.69×) | 2.183 / 2.191 ms |
-
-### 2. Combined NoExcuse-SR + NoExcuse-FG v1.5.7.2 GPU Time (2× MLFG 100%, `HUDLess=YES`)
-| Resolution & Preset | Configuration | SR Time | MLFG Time | Total (SR + FG) | Combined Delta |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| 1440p Quality + 2× MLFG | Stock SR 4.1.2 + NoExcuse-FG | 1.618 ms | 1.315 ms | 2.936 ms | Baseline |
-| 1440p Quality + 2× MLFG | `FSR4+` + NoExcuse-FG | 1.374 ms | 1.323 ms | 2.694 ms | **−0.242 ms (−8.2%)** |
-| 1440p Quality + 2× MLFG | `FSR4-` + NoExcuse-FG | 0.995 ms | 1.311 ms | 2.309 ms | **−0.627 ms (−21.3%)** |
-| 4K Perf + 2× MLFG | Stock SR 4.1.2 + NoExcuse-FG | 3.435 ms | 2.539 ms | 5.987 ms | Baseline |
-| 4K Perf + 2× MLFG | `FSR4+` + NoExcuse-FG | 2.843 ms | 2.539 ms | 5.397 ms | **−0.590 ms (−9.9%)** |
-| 4K Perf + 2× MLFG | `FSR4-` + NoExcuse-FG | 2.079 ms | 2.540 ms | 4.621 ms | **−1.366 ms (−22.8%)** |
-
-### 3. Fidelity & Verification
-- `FSR4+` vs Exact RDNA 4 FP8 GT (7 scenes, Frame 2): Quality 41.06 dB (**+1.31 dB**), Performance 41.36 dB (**+1.89 dB**), Ultra Performance 36.99 dB (**+0.11 dB**).
-- `FSR4-` 6-frame live GPU rollout (7 scenes, f=2..5): Quality Slow 41.28 dB, Quality Fast (9.5 px/f) 42.35 dB, Perf 39.71 dB, UP 39.56 dB, 3× HDR Flash 38.67 dB.
-- Game flags (`verify_all_flags_proxy.exe`): **24/24 PASS** in both `FSR4+` and `FSR4-`.
+| Verification Suite | Scope | Result |
+| :--- | :--- | :--- |
+| Modular Live Switching (`1440p Quality`) | `FSR4+` (`1.398 ms`) → `FSR4-` (`1.040 ms`) → post-CL-vtable-reset (`1.037 ms`, `re-hooked=1`) → `FSR4+` (`1.416 ms`), `devRem=0x00000000` | **PASS** |
+| Monolithic Single-DLL Routing (`amd_fidelityfx_dx12.dll`) | Upscaler `GetVersions` → `4.1.2`, FG `GetVersions` → `1.1.0` preserved, `FSR4-` (`1.027 ms`), post-reset (`1.033 ms`), `FSR4+` (`1.420 ms`), `devRem=0x00000000` | **PASS** |
+| All-Flags & 16-Frame Static TAA (`1516×852 → 2560×1440`) | 11 flag combos (`0 NaN/Inf`); 16-frame static diagonal sword vs 4×4 SSAA GT: `FSR4+` `38.40 dB` vs Stock 4.1.2 `36.76 dB` (**+1.64 dB**) | **PASS** |
+| Binary Dependency & Version Audit | `objdump -p` zero-MinGW audit (3/3 binaries) + `FileVersion=4.1.2.4555` / `ProductVersion=2.1.1` | **AUDIT PASS** |
 
 ---
 
 ## Quick Install & Upgrading
-1. Extract `__ZIPNAME__` to a folder.
-2. Run `install_game.bat` and enter your game's binary folder (e.g. `D:\Cyberpunk2077\bin\x64`).
-   - Upgrading from v2.0.0 builds the 384-shader unified cache (`fsr412_opt_v210_unified.bin`, ~90 s one-time) enabling both `FSR4+` and `FSR4-`.
-   - To pair with Frame Generation in one unified menu, install [NoExcuse-FG v1.5.7.2+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder.
+1. Extract `__ZIPNAME__` to any folder.
+2. Double-click `install_game.bat` (or drag your game folder onto it) and select your game from the detected list.
+   - To pair with Frame Generation in one unified `[Home]` menu (both Modular and Monolithic games), install [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder.
+   - Use `uninstall_game.bat` anytime to restore original game files.
 3. Launch the game and press `Home` to switch between `FSR4+` and `FSR4-` live.
 
 ---
 
-## Checksums (`SHA-256`)
+## Checksums (`SHA-256`) & VirusTotal
 - `__ZIPNAME__`: `__ZIPHASH__`
 - `amd_fidelityfx_upscaler_dx12.dll`: `__DLLHASH__`
+- VirusTotal (`__ZIPNAME__`): https://www.virustotal.com/gui/file/__ZIPHASH__
+- VirusTotal (`amd_fidelityfx_upscaler_dx12.dll`): https://www.virustotal.com/gui/file/__DLLHASH__

@@ -74,7 +74,7 @@ jobs:
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Path "$stage\shaders" -Force | Out-Null
 
-          Copy-Item "dist\amd_fidelityfx_upscaler_dx12.dll","dist\fsr412_transpiler.exe","dist\pack_single_dll.exe","dist\install_game.bat","dist\install_game.ps1","README.md","LICENSE" "$stage\" -Force
+          Copy-Item "dist\amd_fidelityfx_upscaler_dx12.dll","dist\fsr412_transpiler.exe","dist\pack_single_dll.exe","dist\install_game.bat","dist\uninstall_game.bat","dist\install_game.ps1","README.md","LICENSE" "$stage\" -Force
           Copy-Item "dist\shaders\prepass_opt.hlsl" "$stage\shaders\" -Force
 
           $zipName = "noexcuse-sr-$tag-release.zip"
@@ -120,5 +120,5 @@ jobs:
           if ($env:IS_PRERELEASE -eq "true") {
             gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — NoExcuse-SR Preview" --notes-file "dist\RELEASE_NOTES.md" --prerelease
           } else {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — FSR4+ & Flat Half-Width 12-Pass FSR4- + Unified NoExcuse-FG Menu" --notes-file "dist\RELEASE_NOTES.md" --latest
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Lock-Free FSR4+/FSR4- Switching, Monolithic Single-DLL & Universal Installer" --notes-file "dist\RELEASE_NOTES.md" --latest
           }
