@@ -151,6 +151,8 @@ static bool g_initialized = false;
 static bool g_needsAmdExt = false;
 static bool g_hasTurboOdd = false;
 static std::atomic<int>      g_srMode{0}; // 0 = FSR4+ (default, Exact Hybrid), 1 = FSR4- (Half-Width 12P)
+static std::atomic<int>      g_srSharpness{-1}; // -1 = Auto (game default), 0 = Force Off, 1..100 = Force RCAS (%)
+static std::atomic<int>      g_gameSharpness{-1}; // -1 = unknown yet, 0 = game RCAS Off, 1..100 = game RCAS (%)
 static std::atomic<uint64_t> g_lastSrDispatchTick{0};
 static std::wstring          g_srIniPath;
 static std::mutex            g_iniMtx;
@@ -520,7 +522,7 @@ static bool ensureInit() {
 
     loadCacheLocked(dir);
 
-    // Load persistent SR mode from noexcuse_sr.ini next to this DLL (default: FSR4+)
+    // Load persistent SR mode & optional RCAS sharpness override from noexcuse_sr.ini next to this DLL
     g_srIniPath = dir + L"noexcuse_sr.ini";
     if (g_hasTurboOdd) {
         wchar_t val[32] = {};
@@ -530,11 +532,81 @@ static bool ensureInit() {
     } else {
         g_srMode.store(0, std::memory_order_release);
     }
-    logMsg("[FSR4-OPT] NoExcuse-SR v2.1.1 initialized (layout=%s, core=%ls, activeMode=%s).\n",
-        g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
-        coreSource.c_str(),
-        (g_srMode.load(std::memory_order_relaxed) == 1) ? "FSR4- (Half-Width 12P)" : "FSR4+ (Exact Hybrid)");
+    {
+        wchar_t sval[32] = {};
+        GetPrivateProfileStringW(L"NoExcuseSR", L"Sharpness", L"Auto", sval, 32, g_srIniPath.c_str());
+        int parsed = -1;
+        if (sval[0] == L'\0' || _wcsicmp(sval, L"Auto") == 0 || _wcsicmp(sval, L"-1") == 0) {
+            parsed = -1;
+        } else if (_wcsicmp(sval, L"Off") == 0 || _wcsicmp(sval, L"Disabled") == 0) {
+            parsed = 0;
+        } else {
+            bool hasDot = (wcschr(sval, L'.') != nullptr || wcschr(sval, L',') != nullptr);
+            if (hasDot) {
+                for (wchar_t* p = sval; *p; ++p) if (*p == L',') *p = L'.';
+                double fv = wcstod(sval, nullptr);
+                if (fv <= 0.0) parsed = 0;
+                else if (fv <= 1.0) parsed = (int)std::clamp((int)lround(fv * 100.0), 1, 100);
+                else parsed = (int)std::clamp((int)lround(fv), 1, 100);
+            } else {
+                long iv = wcstol(sval, nullptr, 10);
+                if (iv < 0) parsed = -1;
+                else if (iv == 0) parsed = 0;
+                else parsed = (int)std::clamp((int)iv, 1, 100);
+            }
+        }
+        g_srSharpness.store(parsed, std::memory_order_release);
+    }
+    {
+        int sh = g_srSharpness.load(std::memory_order_relaxed);
+        char shBuf[24];
+        if (sh < 0) snprintf(shBuf, sizeof(shBuf), "Auto");
+        else if (sh == 0) snprintf(shBuf, sizeof(shBuf), "Off");
+        else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.1.1 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
+            g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
+            coreSource.c_str(),
+            (g_srMode.load(std::memory_order_relaxed) == 1) ? "FSR4- (Half-Width 12P)" : "FSR4+ (Exact Hybrid)",
+            shBuf);
+    }
     return true;
+}
+
+static void saveSrSharpnessIni(int pct) {
+    struct SaveArg { std::wstring path; int pct; };
+    std::wstring p;
+    {
+        std::lock_guard<std::mutex> lk(g_iniMtx);
+        p = g_srIniPath;
+    }
+    if (p.empty()) return;
+    auto writeFn = [](const std::wstring& path, int v) {
+        wchar_t buf[24];
+        if (v < 0) wcscpy(buf, L"Auto");
+        else if (v == 0) wcscpy(buf, L"Off");
+        else swprintf(buf, 24, L"%d", v);
+        std::lock_guard<std::mutex> lk(g_iniMtx);
+        WritePrivateProfileStringW(L"NoExcuseSR", L"Sharpness", buf, path.c_str());
+    };
+    auto* arg = new SaveArg{ std::move(p), pct };
+    HANDLE ht = CreateThread(nullptr, 0, [](LPVOID lp) -> DWORD {
+        auto* a = static_cast<SaveArg*>(lp);
+        wchar_t buf[24];
+        if (a->pct < 0) wcscpy(buf, L"Auto");
+        else if (a->pct == 0) wcscpy(buf, L"Off");
+        else swprintf(buf, 24, L"%d", a->pct);
+        {
+            std::lock_guard<std::mutex> lk(g_iniMtx);
+            WritePrivateProfileStringW(L"NoExcuseSR", L"Sharpness", buf, a->path.c_str());
+        }
+        delete a;
+        return 0;
+    }, arg, 0, nullptr);
+    if (ht) CloseHandle(ht);
+    else {
+        writeFn(arg->path, arg->pct);
+        delete arg;
+    }
 }
 
 static void saveSrModeIni(int mode) {
@@ -1101,6 +1173,9 @@ int NoExcuseSR_HasTurbo();
 int NoExcuseSR_GetMode();
 int NoExcuseSR_SetMode(int mode);
 int NoExcuseSR_IsActive();
+int NoExcuseSR_GetSharpness();
+int NoExcuseSR_SetSharpness(int pct);
+int NoExcuseSR_GetGameSharpness();
 
 ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) {
     if (!ensureInit()) return 1;
@@ -1169,7 +1244,9 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
     }
     if (dev) {
         hookDevice(dev);
-        sr_ov::StandaloneOverlay::instance().bindCallbacks(NoExcuseSR_GetMode, NoExcuseSR_SetMode, NoExcuseSR_HasTurbo);
+        sr_ov::StandaloneOverlay::instance().bindCallbacks(
+            NoExcuseSR_GetMode, NoExcuseSR_SetMode, NoExcuseSR_HasTurbo,
+            NoExcuseSR_GetSharpness, NoExcuseSR_SetSharpness, NoExcuseSR_GetGameSharpness);
     }
 
     auto isUltraPerfRatio = [&](uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh) -> uint32_t {
@@ -1280,9 +1357,11 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     float ddPreExp = 1.0f;
     ID3D12GraphicsCommandList* cl = nullptr;
     ID3D12Resource* outTex = nullptr;
+    const ffxDispatchDescUpscale* ddPtr = nullptr;
     for (const ffxApiHeader* h = desc; h != nullptr; h = h->pNext) {
         if (h->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE) {
             auto* dd = reinterpret_cast<const ffxDispatchDescUpscale*>(h);
+            ddPtr = dd;
             rw = dd->renderSize.width;  rh = dd->renderSize.height;
             uw = dd->upscaleSize.width; uh = dd->upscaleSize.height;
             ddReset = dd->reset;
@@ -1291,6 +1370,31 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
             cl = reinterpret_cast<ID3D12GraphicsCommandList*>(dd->commandList);
             outTex = reinterpret_cast<ID3D12Resource*>(dd->output.resource);
             break;
+        }
+    }
+
+    // Track what RCAS sharpening value the game itself sends, and apply user override non-destructively if configured
+    ffxDispatchDescUpscale ddCopy{};
+    const ffxDispatchDescHeader* effectiveDispatchDesc = desc;
+    if (ddPtr) {
+        int gamePct = ddPtr->enableSharpening
+            ? std::clamp((int)lroundf(std::clamp(ddPtr->sharpness, 0.0f, 1.0f) * 100.0f), 1, 100)
+            : 0;
+        int prevGame = g_gameSharpness.exchange(gamePct, std::memory_order_relaxed);
+        int ovr = g_srSharpness.load(std::memory_order_acquire);
+        if (prevGame != gamePct) {
+            char ovrBuf[24];
+            if (ovr < 0) snprintf(ovrBuf, sizeof(ovrBuf), "Auto");
+            else if (ovr == 0) snprintf(ovrBuf, sizeof(ovrBuf), "Off");
+            else snprintf(ovrBuf, sizeof(ovrBuf), "%d%%", ovr);
+            logMsg("[FSR4-OPT] Game RCAS sharpening detected: %s (raw=%.3f) [NoExcuse override=%s]\n",
+                gamePct > 0 ? "ON" : "OFF", ddPtr->sharpness, ovrBuf);
+        }
+        if (ovr >= 0 && desc && desc->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE) {
+            ddCopy = *ddPtr;
+            ddCopy.enableSharpening = (ovr > 0);
+            ddCopy.sharpness = (ovr > 0) ? (ovr * 0.01f) : 0.0f;
+            effectiveDispatchDesc = &ddCopy.header;
         }
     }
 
@@ -1347,7 +1451,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     t_oddFrameActive = runOdd;
     t_skipNextDispatch = false;
     t_halfDispatchX = false;
-    ffxReturnCode_t rc = g_origDispatch(context, desc);
+    ffxReturnCode_t rc = g_origDispatch(context, effectiveDispatchDesc);
     t_oddFrameActive = false;
     t_skipNextDispatch = false;
     t_halfDispatchX = false;
@@ -1424,6 +1528,28 @@ int NoExcuseSR_SetMode(int mode) {
 int NoExcuseSR_IsActive() {
     uint64_t last = g_lastSrDispatchTick.load(std::memory_order_relaxed);
     return (last != 0 && (GetTickCount64() - last) < 3000ULL) ? 1 : 0;
+}
+
+int NoExcuseSR_GetSharpness() {
+    ensureInit();
+    return g_srSharpness.load(std::memory_order_acquire);
+}
+
+int NoExcuseSR_SetSharpness(int pct) {
+    ensureInit();
+    int eff = (pct < 0) ? -1 : std::clamp(pct, 0, 100);
+    int prev = g_srSharpness.exchange(eff, std::memory_order_acq_rel);
+    if (prev != eff) {
+        saveSrSharpnessIni(eff);
+        if (eff < 0) logMsg("[FSR4-OPT] Live RCAS sharpness override set to Auto (game default).\n");
+        else if (eff == 0) logMsg("[FSR4-OPT] Live RCAS sharpness override set to OFF.\n");
+        else logMsg("[FSR4-OPT] Live RCAS sharpness override set to %d%%.\n", eff);
+    }
+    return eff;
+}
+
+int NoExcuseSR_GetGameSharpness() {
+    return g_gameSharpness.load(std::memory_order_relaxed);
 }
 
 } // extern "C"

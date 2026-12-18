@@ -9,3 +9,6 @@ EXPORTS
     NoExcuseSR_GetMode
     NoExcuseSR_SetMode
     NoExcuseSR_IsActive
+    NoExcuseSR_GetSharpness
+    NoExcuseSR_SetSharpness
+    NoExcuseSR_GetGameSharpness
