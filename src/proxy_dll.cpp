@@ -563,7 +563,7 @@ static bool ensureInit() {
         if (sh < 0) snprintf(shBuf, sizeof(shBuf), "Auto");
         else if (sh == 0) snprintf(shBuf, sizeof(shBuf), "Off");
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.1.1 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.1.2 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
             coreSource.c_str(),
             (g_srMode.load(std::memory_order_relaxed) == 1) ? "FSR4- (Half-Width 12P)" : "FSR4+ (Exact Hybrid)",

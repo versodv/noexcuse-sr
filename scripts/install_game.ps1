@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Universal 1-Click Game Installer for NoExcuse-SR v2.1.1 (FSR4+ & Flat Half-Width 12-Pass FSR4- for RDNA 3 & RDNA 2).
+    Universal 1-Click Game Installer for NoExcuse-SR v2.1.2 (FSR4+ & Flat Half-Width 12-Pass FSR4- for RDNA 3 & RDNA 2).
 
 .DESCRIPTION
     Automatically locates (or downloads from official AMD FidelityFX SDK v2.4.0) the official AMD FSR 4.1.2.4555
@@ -24,11 +24,11 @@ $ErrorActionPreference = "Stop"
 $ScriptDir  = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "FSR412_RDNA3_Opt"
 $FgCache    = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
-$ShaderPackVer = "v2.1.1"
-$CompatShaderPackVers = @("v2.1.0", "v2.1.1")
+$ShaderPackVer = "v2.1.2"
+$CompatShaderPackVers = @("v2.1.2")
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v2.1.1 — Universal FSR4+ / FSR4- Game Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v2.1.2 — Universal FSR4+ / FSR4- Game Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Check if user opened install_game.bat directly inside an unextracted Windows ZIP preview

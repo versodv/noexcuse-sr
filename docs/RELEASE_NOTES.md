@@ -1,6 +1,6 @@
-# NoExcuse-SR __TAG__ — Lock-Free `FSR4+`/`FSR4-` Switching, Monolithic Single-DLL Support & Universal 1-Click Installer
+# NoExcuse-SR __TAG__ — GPTQ Calibration, Faster `postpass` / `FSR4-` Loader & Live Pre-HUD RCAS Sharpness
 
-NoExcuse-SR __TAG__ fixes live `FSR4+` ↔ `FSR4-` switching under AMD dynamic CommandList vtable resets, adds **Monolithic single-DLL (`amd_fidelityfx_dx12.dll`)** support so legacy FSR 3.1 single-DLL games upgrade cleanly to FSR 4.1.2 without losing Frame Generation, and brings NoExcuse-FG's universal auto-discovery installer, shared `%LOCALAPPDATA%` cache, and 1-click `uninstall_game.bat` to NoExcuse-SR.
+NoExcuse-SR __TAG__ delivers **0.000 ms GPU-cost GPTQ Hessian calibration** across all 32 U-Net conv layers (pushing `FSR4+` Performance `+0.68 dB` and Ultra Performance `+0.67 dB` ahead of `v2.1.1`, beating Stock AMD 4.1.2 across every single preset), **faster and cleaner `postpass` / `FSR4-` shaders** (`−72%` ScratchBuffer loads + direct `half2` 3:1 expansion, `−2%` to `−3%` `FSR4-` GPU time), and a **live pre-HUD FSR RCAS Sharpness override** (`Auto / Off / 10%–100%`) controllable from `[Home]` and saved to `noexcuse_sr.ini`.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do not use NoExcuse-SR in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
@@ -9,24 +9,23 @@ NoExcuse-SR __TAG__ fixes live `FSR4+` ↔ `FSR4-` switching under AMD dynamic C
 > **Zero Proprietary AMD Blobs:** This release archive contains only local build/install tools and the lock-free proxy DLL. On first run, `install_game.bat` locates your official AMD FSR `4.1.2.4555` DLL (or downloads the official AMD FidelityFX SDK v2.4.0 with 1 click) and compiles all 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) locally once into `%LOCALAPPDATA%\FSR412_RDNA3_Opt\`.
 
 > [!NOTE]
-> **Upgrading from v2.1.0:** Existing `v2.1.0` 384-shader caches are 100% compatible and reused automatically with zero shader recompilation wait. For unified `[Home]` menu support on Monolithic single-DLL games, pair with [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg/releases/latest).
+> **Upgrading from v2.1.0 / v2.1.1:** Because __TAG__ upgrades the compiled shader pack (GPTQ weights + optimized `postpass` + `FSR4-` `10×18` loader), `install_game.bat` automatically rebuilds your shared `%LOCALAPPDATA%` 384-shader cache once (~1–2 min). For unified `[Home]` menu control of both `SR Mode` and **`RCAS` Sharpness**, pair with [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg/releases/latest).
 
 ---
 
-## What's New in __TAG__ (vs v2.1.0)
+## What's New in __TAG__ (vs v2.1.1)
 
-### 1. Lock-Free `FSR4+` ↔ `FSR4-` Switching & Dynamic CommandList Vtable Safety (`src/proxy_dll.cpp`)
-- **Zero-Mutex CommandList Hook (`hkClDispatch` / `hkClSetPSO`):** Replaced the per-dispatch mutex lookup with a lock-free live-slot-checked hook (`g_primOrigClDispatch/SetPSO` + `g_clVtOverrides` + `g_hookedClVts`). Automatically re-hooks if `amdxc64.dll` resets CommandList vtables mid-session while never double-hooking over `NoExcuse-FG`, Steam, or RTSS.
-- **Relaxed `FSR4-` Activation Guard & Accurate Diagnostics:** Fixed the `FSR4-` activation guard (`nSwaps > 0`), fixed startup/lazy-init logs so `activeMode=FSR4+` / `FSR4-` and `backend=Unified-DP4A+FP16(RDNA2/3)` are always accurately reported, and ensured logs always write cleanly to `%LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_rdna3_opt.log` even when the game lives in protected `Program Files`.
+### 1. Zero-GPU-Cost GPTQ Hessian Calibration (`src/noexcuse_fp8_gen.h`, `src/fsr412_transpiler.cpp`)
+- **Per-Layer Hessian-Weighted Q3 + Cholesky GPTQ (`H = X Xᵀ + 0.05·diag_mean·I`):** Applied across all 32 conv layers (`pass1..12`, `p3_dn`, `p6_dn`) with **0.000 ms GPU overhead** and only `+1.7 s` one-time CPU calibration time.
+- **Dedicated `FSR4-` Model B Spatial-Stride Calibration:** Uses channel-only `1×1` GPTQ (`w2/w3`) + clean spatial `Q3` on `3×3 w1` / `2×2 dn` for `FSR4-` Model B (`1.5×`/`2.0×`) so horizontal high-frequency scenes (`MoireHF`, thin wires) improve cleanly (`+0.23 dB` Quality, `+0.12 dB` Performance), while preserving full GPTQ on `FSR4-` Model A (`+0.69 dB` Ultra Performance) and all `FSR4+` passes.
 
-### 2. Monolithic Single-DLL (`amd_fidelityfx_dx12.dll`) Support & Shared Global Cache
-- **Seamless Single-DLL Upgrade (`amd_fidelityfx_dx12.dll`):** Automatically detects when deployed as `amd_fidelityfx_dx12.dll`, routes Upscaler (`0x0001xxxx`) queries/contexts/dispatches to FSR 4.1.2 (stripping legacy `FFX_API_DESC_TYPE_OVERRIDE_VERSION` nodes), and transparently forwards Frame Generation / SwapChain / Denoiser (`0x0002xxxx` / `0x0003xxxx`) to `amd_fidelityfx_dx12.dll.old`.
-- **Shared `%LOCALAPPDATA%\FSR412_RDNA3_Opt\` Cache:** Stores `fsr412_core.dll` and `fsr412_rdna3_opt.bin` once per PC — zero 70 MB duplication in every game folder.
-- **Embedded Version Metadata (`src/version.rc`):** Stamped `FileVersion=4.1.2.4555`, `ProductName="NoExcuse-SR (noexcuse-sr)"`, `ProductVersion=2.1.1` so game engines and installers cleanly identify the proxy.
+### 2. Faster & Cleaner `postpass` and `FSR4-` (`:HW`) Loader (`src/noexcuse_fp8_gen.h`)
+- **72% Fewer `FSR4-` `postpass:HW` Memory Loads + Direct `half2` 3:1 Upsampling:** Replaced `648` per-tile `ScratchBuffer.Load4` reads + intermediate `pack_clamp_s8` loss with a `10×18` (`180` loads, `−72.2%`) LDS loader and direct `half2` 3:1 interpolation (`alloca=0`), cutting `FSR4-` GPU time by **−1.7% to −3.0%** while improving static PSNR (`+0.46 dB`) and cutting `MaxErr` by **−10.7%**.
+- **NaN-Safe `tanh` & `groupshared uint2` LDS:** Replaced `(e2 - 1)/(e2 + 1)` with `1 - 2·rcp(exp2(kp.x) + 1)` (eliminating `±Inf` NaN risk) and widened color/feature LDS accesses to `uint2` (`ds_load_b64`).
 
-### 3. Universal 1-Click Installer & Uninstaller (`install_game.bat`, `install_game.ps1`, `uninstall_game.bat`)
-- **9-Source Automatic Game Discovery:** Scans Steam, Epic, GOG, Xbox, EA, Ubisoft, Battle.net, Riot, and common install folders (with strict exclusions) and supports drag-and-drop or manual paths.
-- **Automatic UAC Elevation & 1-Click Official SDK Setup:** Self-elevates for `Program Files`, reuses `dxc.exe` from `%LOCALAPPDATA%\RDNA3-MLFG\dxc` when present, supports **Modular**, **Monolithic**, and **FFX Loader** layouts, and includes `uninstall_game.bat` to restore original backups cleanly.
+### 3. Live Pre-HUD FSR RCAS Sharpness Override (`src/proxy_dll.cpp`, `src/proxy_dll.def`, `src/sr_overlay.h`)
+- **Pre-HUD Sharpness Control (`Auto / Off / 10%–100%`):** Intercepts `ffxDispatchDescUpscale::enableSharpening` and `sharpness` cleanly before HUD rendering — ideal for games that lock RCAS to 100% or omit a sharpening slider.
+- **Live Detection, Persistence & Interop:** Automatically logs and displays what RCAS percentage the game natively sends (`Auto (Game: 100%)`), persists user settings to `noexcuse_sr.ini` (`Sharpness=Auto|Off|10..100`) on a background thread, adds a `RCAS` row to the standalone `[Home]` overlay, and exports `NoExcuseSR_GetSharpness` / `NoExcuseSR_SetSharpness` / `NoExcuseSR_GetGameSharpness` for [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg/releases/latest).
 
 ---
 
@@ -34,19 +33,20 @@ NoExcuse-SR __TAG__ fixes live `FSR4+` ↔ `FSR4-` switching under AMD dynamic C
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Modular Live Switching (`1440p Quality`) | `FSR4+` (`1.398 ms`) → `FSR4-` (`1.040 ms`) → post-CL-vtable-reset (`1.037 ms`, `re-hooked=1`) → `FSR4+` (`1.416 ms`), `devRem=0x00000000` | **PASS** |
-| Monolithic Single-DLL Routing (`amd_fidelityfx_dx12.dll`) | Upscaler `GetVersions` → `4.1.2`, FG `GetVersions` → `1.1.0` preserved, `FSR4-` (`1.027 ms`), post-reset (`1.033 ms`), `FSR4+` (`1.420 ms`), `devRem=0x00000000` | **PASS** |
-| All-Flags & 16-Frame Static TAA (`1516×852 → 2560×1440`) | 11 flag combos (`0 NaN/Inf`); 16-frame static diagonal sword vs 4×4 SSAA GT: `FSR4+` `38.40 dB` vs Stock 4.1.2 `36.76 dB` (**+1.64 dB**) | **PASS** |
-| Binary Dependency & Version Audit | `objdump -p` zero-MinGW audit (3/3 binaries) + `FileVersion=4.1.2.4555` / `ProductVersion=2.1.1` | **AUDIT PASS** |
+| Exact 9-Tap Bicubic RDNA 4 FP8 GT (`512×288`, 7 Scenes) | `FSR4+`: Q `57.76` (**+0.67 dB** vs Stock), P `56.61` (**+0.42 dB** vs Stock, **+0.68 dB** vs v2.1.1), UP `52.43` (**+1.60 dB** vs Stock, **+0.67 dB** vs v2.1.1); `FSR4-`: Q `53.62`, P `53.35`, UP `47.32` (**+0.69 dB** vs v2.1.1) | **PASS** |
+| Interleaved GPU Timing (`1440p Q / NativeAA / 4K P`) | `FSR4+`: `1.389 / 1.464 / 3.002 ms`; `FSR4-`: `0.974 / 1.021 / 2.103 ms` (**−1.5% to −3.0%** vs v2.1.1) | **PASS** |
+| Live Pre-HUD RCAS Override (`verify_rcas_live.exe`) | Modular + Standalone single-DLL: game `OFF`/`80%` detect, live `80%` force & `OFF` suppress, `BadPixels=0`, `devRem=0x0` | **PASS** |
+| Modular, Monolithic & 11-Flag Coverage | `ALL_SR_TESTS_PASSED` on Modular, Monolithic (`amd_fidelityfx_dx12.dll` + FG passthrough), and Standalone Single-DLL; 11/11 flag combos `Bad=0` | **PASS** |
+| Binary Dependency & Version Audit | `objdump -p` zero-MinGW audit (3/3 binaries) + `FileVersion=4.1.2.4555` / `ProductVersion=2.1.2` | **AUDIT PASS** |
 
 ---
 
 ## Quick Install & Upgrading
 1. Extract `__ZIPNAME__` to any folder.
 2. Double-click `install_game.bat` (or drag your game folder onto it) and select your game from the detected list.
-   - To pair with Frame Generation in one unified `[Home]` menu (both Modular and Monolithic games), install [NoExcuse-FG v1.5.7.4+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder.
+   - To pair with Frame Generation + unified `SR Mode` & `RCAS` rows in one `[Home]` menu, install [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder.
    - Use `uninstall_game.bat` anytime to restore original game files.
-3. Launch the game and press `Home` to switch between `FSR4+` and `FSR4-` live.
+3. Launch the game and press `Home` to switch `FSR4+ / FSR4-` and adjust pre-HUD `RCAS` sharpness live.
 
 ---
 
