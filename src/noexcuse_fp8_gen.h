@@ -569,26 +569,152 @@ static inline CalTensor cal_up(const CalTensor& in, const CalTensor& skip, const
     return out;
 }
 
+struct LayerStat {
+    int G = 1, K = 0; // K = T * ICg
+    std::vector<double> H;   // [G][K*K]
+    std::vector<double> mu;  // [G][K]
+    double count = 0.0;
+    void init(int g, int k) { G = g; K = k; H.assign((size_t)g * k * k, 0.0); mu.assign((size_t)g * k, 0.0); count = 0.0; }
+};
+
+static inline void accumLayer3x3(const CalTensor& in, int G, LayerStat& ls) {
+    int W = in.W, H = in.H, ICg = in.C / G, K = 9 * ICg;
+    if (ls.K == 0) ls.init(G, K);
+    std::vector<double> u(K);
+    int stride = (W * H > 4096) ? 2 : 1;
+    for (int y = 0; y < H; y += stride) for (int x = 0; x < W; x += stride) {
+        for (int g = 0; g < G; ++g) {
+            for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                int t = (dy + 1) * 3 + (dx + 1);
+                int sy = y + dy, sx = x + dx;
+                if (sy >= 0 && sy < H && sx >= 0 && sx < W) {
+                    const float* sp = in.ptr(sx, sy) + g * ICg;
+                    for (int ic = 0; ic < ICg; ++ic) u[(size_t)t * ICg + ic] = sp[ic];
+                } else {
+                    for (int ic = 0; ic < ICg; ++ic) u[(size_t)t * ICg + ic] = 0.0;
+                }
+            }
+            double* Hp = &ls.H[(size_t)g * K * K];
+            double* mp = &ls.mu[(size_t)g * K];
+            for (int i = 0; i < K; ++i) {
+                double ui = u[i]; mp[i] += ui;
+                double* Hrow = Hp + (size_t)i * K;
+                for (int j = i; j < K; ++j) Hrow[j] += ui * u[j];
+            }
+        }
+        ls.count += 1.0;
+    }
+}
+
+static inline void accumLayer1x1(const CalTensor& in, LayerStat& ls) {
+    int N = in.W * in.H, K = in.C;
+    if (ls.K == 0) ls.init(1, K);
+    int stride = (N > 4096) ? 2 : 1;
+    double* Hp = ls.H.data(); double* mp = ls.mu.data();
+    for (int p = 0; p < N; p += stride) {
+        const float* sp = &in.d[(size_t)p * K];
+        for (int i = 0; i < K; ++i) {
+            double ui = sp[i]; mp[i] += ui;
+            double* Hrow = Hp + (size_t)i * K;
+            for (int j = i; j < K; ++j) Hrow[j] += ui * sp[j];
+        }
+        ls.count += 1.0;
+    }
+}
+
+static inline void accumLayerDn(const CalTensor& in, LayerStat& ls) {
+    int oW = in.W / 2, oH = in.H / 2, IC = in.C, K = 4 * IC;
+    if (ls.K == 0) ls.init(1, K);
+    std::vector<double> u(K);
+    double* Hp = ls.H.data(); double* mp = ls.mu.data();
+    for (int y = 0; y < oH; ++y) for (int x = 0; x < oW; ++x) {
+        for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+            int t = dy * 2 + dx;
+            const float* sp = in.ptr(x * 2 + dx, y * 2 + dy);
+            for (int ic = 0; ic < IC; ++ic) u[(size_t)t * IC + ic] = sp[ic];
+        }
+        for (int i = 0; i < K; ++i) {
+            double ui = u[i]; mp[i] += ui;
+            double* Hrow = Hp + (size_t)i * K;
+            for (int j = i; j < K; ++j) Hrow[j] += ui * u[j];
+        }
+        ls.count += 1.0;
+    }
+}
+
+static inline void mirrorLayerH(LayerStat& ls) {
+    int K = ls.K;
+    for (int g = 0; g < ls.G; ++g) {
+        double* Hp = &ls.H[(size_t)g * K * K];
+        for (int i = 0; i < K; ++i)
+            for (int j = 0; j < i; ++j) Hp[(size_t)i * K + j] = Hp[(size_t)j * K + i];
+    }
+}
+
 static inline QuantConv quantizeConv(
     const ConvWeights& cw,
     const std::vector<float>& inS, bool inIsReLU,
     const std::vector<float>* outS, bool outIsReLU,
     const std::vector<float>* skipS,
-    const std::vector<float>* logitGain = nullptr)
+    const std::vector<float>* logitGain = nullptr,
+    const LayerStat* ls = nullptr)
 {
     QuantConv q;
     q.OC = cw.OC; q.IC = cw.IC; q.T = cw.T; q.groups = cw.groups;
-    int G = cw.groups, OCg = cw.OC / G, ICg = cw.IC / G, T = cw.T;
+    int G = cw.groups, OCg = cw.OC / G, ICg = cw.IC / G, T = cw.T, K = T * ICg;
     q.wq.resize(cw.w.size());
     q.k.resize(cw.OC);
     q.d.resize(cw.OC);
     if (skipS) q.ks.resize(cw.OC);
 
+    const double kGptqDamp = 0.05;
     for (int g = 0; g < G; ++g) {
+        std::vector<double> Hdiag(K, 1.0), muU(K, 0.0), LhInv;
+        bool hasGptq = false;
+        if (ls && ls->count > 0.0 && ls->K == K && ls->G == G) {
+            double invN = 1.0 / ls->count;
+            double diagSum = 0.0;
+            for (int i = 0; i < K; ++i) {
+                int ic = i % ICg;
+                double sc = 1.0 / (double)inS[g * ICg + ic];
+                muU[i] = ls->mu[(size_t)g * K + i] * invN * sc;
+                Hdiag[i] = ls->H[(size_t)g * K * K + (size_t)i * K + i] * invN * sc * sc;
+                diagSum += Hdiag[i];
+            }
+            std::vector<double> Hmat((size_t)K * K, 0.0);
+            double lam = kGptqDamp * std::max(diagSum / (double)K, 1e-6);
+            for (int i = 0; i < K; ++i) {
+                int icI = i % ICg; double scI = 1.0 / (double)inS[g * ICg + icI];
+                for (int j = 0; j < K; ++j) {
+                    int icJ = j % ICg; double scJ = 1.0 / (double)inS[g * ICg + icJ];
+                    Hmat[(size_t)i * K + j] = ls->H[(size_t)g * K * K + (size_t)i * K + j] * invN * scI * scJ;
+                }
+                Hmat[(size_t)i * K + i] += lam;
+            }
+            std::vector<double> Hinv((size_t)K * K, 0.0);
+            for (int i = 0; i < K; ++i) Hinv[(size_t)i * K + i] = 1.0;
+            if (solveSpdSmall(K, K, Hmat, Hinv)) {
+                LhInv = std::move(Hinv);
+                bool okChol = true;
+                for (int j = 0; j < K; ++j) {
+                    double piv = LhInv[(size_t)j * K + j];
+                    if (piv <= 1e-12) { okChol = false; break; }
+                    double invSqrt = 1.0 / sqrt(piv);
+                    LhInv[(size_t)j * K + j] = sqrt(piv);
+                    for (int k = j + 1; k < K; ++k) LhInv[(size_t)j * K + k] *= invSqrt;
+                    for (int r = j + 1; r < K; ++r) {
+                        double ujr = LhInv[(size_t)j * K + r];
+                        for (int c = r; c < K; ++c) LhInv[(size_t)r * K + c] -= ujr * LhInv[(size_t)j * K + c];
+                    }
+                }
+                hasGptq = okChol;
+            }
+        }
+
         for (int oc = 0; oc < OCg; ++oc) {
             int ocTot = g * OCg + oc;
             float maxAbs = 1e-7f;
-            std::vector<float> vals((size_t)T * ICg);
+            std::vector<float> vals(K);
             for (int t = 0; t < T; ++t) {
                 for (int ic = 0; ic < ICg; ++ic) {
                     float val = cw.w[(size_t)((g * T + t) * OCg + oc) * ICg + ic] * inS[g * ICg + ic];
@@ -597,33 +723,51 @@ static inline QuantConv quantizeConv(
                     if (av > maxAbs) maxAbs = av;
                 }
             }
-            // Q3: MSE-optimal per-channel weight scale shrinkage (0.000 ms runtime cost, -27.5% MaxErr, +0.21 dB Std3)
+            // Hessian-weighted Q3 MSE per-channel weight scale shrinkage (0.000 ms GPU cost)
             float sw = maxAbs / 127.0f;
-            float bestErr = 1e30f;
+            double bestErr = 1e30;
             for (int st = 0; st <= 12; ++st) {
                 float alpha = 0.76f + 0.02f * st;
                 float candSw = (maxAbs * alpha) / 127.0f;
                 float invCand = 1.0f / candSw;
-                float err = 0.0f;
-                for (float v : vals) {
-                    float qv = (float)quant_s8(v, invCand) * candSw;
-                    float df = v - qv;
-                    err += df * df;
+                double err = 0.0;
+                for (int i = 0; i < K; ++i) {
+                    double qv = (double)quant_s8(vals[i], invCand) * candSw;
+                    double df = (double)vals[i] - qv;
+                    err += df * df * (hasGptq ? std::max(Hdiag[i], 1e-4) : 1.0);
                 }
                 if (err < bestErr) { bestErr = err; sw = candSw; }
             }
             float invSw = 1.0f / sw;
+            std::vector<int8_t> wqRow(K);
+            if (hasGptq) {
+                // GPTQ (H = X X^T + 0.05*diag_mean*I) channel error compensation
+                std::vector<double> wCur(K);
+                for (int i = 0; i < K; ++i) wCur[i] = vals[i];
+                for (int j = 0; j < K; ++j) {
+                    int8_t wv = quant_s8((float)wCur[j], invSw);
+                    wqRow[j] = wv;
+                    double err = (wCur[j] - (double)wv * sw) / LhInv[(size_t)j * K + j];
+                    for (int k = j + 1; k < K; ++k) wCur[k] -= err * LhInv[(size_t)j * K + k];
+                }
+            } else {
+                for (int i = 0; i < K; ++i) wqRow[i] = quant_s8(vals[i], invSw);
+            }
+
             int32_t sumWq = 0;
+            double dcErr = 0.0;
             for (int t = 0; t < T; ++t) {
                 for (int ic = 0; ic < ICg; ++ic) {
+                    int i = t * ICg + ic;
                     size_t idx = (size_t)((g * T + t) * OCg + oc) * ICg + ic;
-                    int8_t wv = quant_s8(vals[(size_t)t * ICg + ic], invSw);
-                    q.wq[idx] = wv;
-                    sumWq += (int32_t)wv;
+                    q.wq[idx] = wqRow[i];
+                    sumWq += (int32_t)wqRow[i];
+                    dcErr += ((double)vals[i] - (double)wqRow[i] * sw) * muU[i];
                 }
             }
             float bEff = cw.b[ocTot];
             if (inIsReLU) bEff += 128.0f * sw * (float)sumWq;
+            (void)dcErr; // Pure GPTQ (no calibration-mean DC shift -> preserves dark scenes like NeonHDR/DarkFog!)
 
             if (outS) {
                 float invOut = 1.0f / (*outS)[ocTot];
@@ -658,11 +802,25 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
     ActStats st[ACT_COUNT];
     for (int i = 0; i < ACT_COUNT; ++i) st[i].init(chs[i], relus[i]);
 
+    enum LStatId {
+        LS_P1_W1, LS_P1_W2, LS_P1_W3, LS_P2_W1, LS_P2_W2, LS_P2_W3, LS_P3_DN,
+        LS_P4_W1, LS_P4_W2, LS_P4_W3, LS_P5_W1, LS_P5_W2, LS_P5_W3, LS_P6_DN,
+        LS_P7_W1, LS_P7_W2, LS_P7_W3, LS_P8_W1, LS_P8_W2, LS_P8_W3, LS_P9_W1, LS_P9_W2, LS_P9_W3,
+        LS_P10_W1, LS_P10_W2, LS_P10_W3, LS_P11_W1, LS_P11_W2, LS_P11_W3,
+        LS_P12_W1, LS_P12_W2, LS_P12_W3, LS_COUNT
+    };
+    LayerStat lstat[LS_COUNT];
+
     auto obsFp8 = [&](CalTensor& t, ActId id) {
         st[id].observe(t);
         for (float& v : t.d) v = q_fp8(v);
     };
-    auto runBlk = [&](const CalTensor& in, const BlockWeights& bw, ActId s1Id, ActId hId, ActId outId) {
+    auto runBlk = [&](const CalTensor& in, const BlockWeights& bw, ActId s1Id, ActId hId, ActId outId, int l1, int l2, int l3) {
+        if (l1 >= 0) {
+            CalTensor inW1(in.W, in.H, bw.w1.IC);
+            for (int i = 0; i < in.W * in.H; ++i) memcpy(&inW1.d[(size_t)i * bw.w1.IC], &in.d[(size_t)i * in.C], bw.w1.IC * 4);
+            accumLayer3x3(inW1, bw.w1.groups, lstat[l1]);
+        }
         CalTensor s1 = cal_conv3x3(in, bw.w1); obsFp8(s1, s1Id);
         CalTensor w2In(in.W, in.H, in.C);
         int spC = bw.w1.OC;
@@ -671,7 +829,9 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
             memcpy(d, s1.ptr(x, y), spC * 4);
             if (in.C > spC) memcpy(d + spC, in.ptr(x, y) + spC, (in.C - spC) * 4);
         }
+        if (l2 >= 0) accumLayer1x1(w2In, lstat[l2]);
         CalTensor h = cal_conv1x1(w2In, bw.w2, true); obsFp8(h, hId);
+        if (l3 >= 0) accumLayer1x1(h, lstat[l3]);
         CalTensor out = cal_conv1x1(h, bw.w3, false, &in); obsFp8(out, outId);
         return out;
     };
@@ -783,21 +943,23 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
                 }
             }
             obsFp8(t0, ACT_PRE);
-            CalTensor t1  = runBlk(t0,  m.p1,  ACT_P1_S1,  ACT_P1_H,  ACT_P1_OUT);
-            CalTensor t2  = runBlk(t1,  m.p2,  ACT_P2_S1,  ACT_P2_H,  ACT_P2_OUT);
+            CalTensor t1  = runBlk(t0,  m.p1,  ACT_P1_S1,  ACT_P1_H,  ACT_P1_OUT,  LS_P1_W1,  LS_P1_W2,  LS_P1_W3);
+            CalTensor t2  = runBlk(t1,  m.p2,  ACT_P2_S1,  ACT_P2_H,  ACT_P2_OUT,  LS_P2_W1,  LS_P2_W2,  LS_P2_W3);
+            accumLayerDn(t2, lstat[LS_P3_DN]);
             CalTensor t3  = cal_dn(t2,  m.p3_dn); obsFp8(t3, ACT_P3_OUT);
-            CalTensor t4  = runBlk(t3,  m.p4,  ACT_P4_S1,  ACT_P4_H,  ACT_P4_OUT);
-            CalTensor t5  = runBlk(t4,  m.p5,  ACT_P5_S1,  ACT_P5_H,  ACT_P5_OUT);
+            CalTensor t4  = runBlk(t3,  m.p4,  ACT_P4_S1,  ACT_P4_H,  ACT_P4_OUT,  LS_P4_W1,  LS_P4_W2,  LS_P4_W3);
+            CalTensor t5  = runBlk(t4,  m.p5,  ACT_P5_S1,  ACT_P5_H,  ACT_P5_OUT,  LS_P5_W1,  LS_P5_W2,  LS_P5_W3);
+            accumLayerDn(t5, lstat[LS_P6_DN]);
             CalTensor t6  = cal_dn(t5,  m.p6_dn); obsFp8(t6, ACT_P6_OUT);
-            CalTensor t7  = runBlk(t6,  m.p7,  ACT_P7_S1,  ACT_P7_H,  ACT_P7_OUT);
-            CalTensor t8  = runBlk(t7,  m.p8,  ACT_P8_S1,  ACT_P8_H,  ACT_P8_OUT);
-            CalTensor t9b = runBlk(t8,  m.p9,  ACT_P9_S1,  ACT_P9_H,  ACT_P9_OUT);
+            CalTensor t7  = runBlk(t6,  m.p7,  ACT_P7_S1,  ACT_P7_H,  ACT_P7_OUT,  LS_P7_W1,  LS_P7_W2,  LS_P7_W3);
+            CalTensor t8  = runBlk(t7,  m.p8,  ACT_P8_S1,  ACT_P8_H,  ACT_P8_OUT,  LS_P8_W1,  LS_P8_W2,  LS_P8_W3);
+            CalTensor t9b = runBlk(t8,  m.p9,  ACT_P9_S1,  ACT_P9_H,  ACT_P9_OUT,  LS_P9_W1,  LS_P9_W2,  LS_P9_W3);
             CalTensor t9  = cal_up(t9b, t5, m.p9_up); obsFp8(t9, ACT_P9_UP);
-            CalTensor t10 = runBlk(t9,  m.p10, ACT_P10_S1, ACT_P10_H, ACT_P10_OUT);
-            CalTensor t11b= runBlk(t10, m.p11, ACT_P11_S1, ACT_P11_H, ACT_P11_OUT);
+            CalTensor t10 = runBlk(t9,  m.p10, ACT_P10_S1, ACT_P10_H, ACT_P10_OUT, LS_P10_W1, LS_P10_W2, LS_P10_W3);
+            CalTensor t11b= runBlk(t10, m.p11, ACT_P11_S1, ACT_P11_H, ACT_P11_OUT, LS_P11_W1, LS_P11_W2, LS_P11_W3);
             CalTensor t11 = cal_up(t11b,t2, m.p11_up); obsFp8(t11, ACT_P11_UP);
-            CalTensor t12 = runBlk(t11, m.p12, ACT_P12_S1, ACT_P12_H, ACT_P12_OUT);
-            CalTensor tpp = runBlk(t12, m.pp,  ACT_PP_S1,  ACT_PP_H,  ACT_PP_OUT);
+            CalTensor t12 = runBlk(t11, m.p12, ACT_P12_S1, ACT_P12_H, ACT_P12_OUT, LS_P12_W1, LS_P12_W2, LS_P12_W3);
+            CalTensor tpp = runBlk(t12, m.pp,  ACT_PP_S1,  ACT_PP_H,  ACT_PP_OUT,  -1, -1, -1);
             CalTensor ppO = cal_conv1x1(tpp, m.pp_w4, false);
 
             for (int hy = 0; hy < hH; ++hy) for (int hx = 0; hx < hW; ++hx) {
@@ -827,26 +989,35 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
         }
     }
 
+    // TODO(FSR4- :HW Model B GPTQ):
+    // Full-width GPTQ (damp=0.05) improves FSR4+ across all modes (+0.68 dB Perf, +0.67 dB UP, +1.19 dB Static 16f)
+    // and FSR4- Model A (+0.69 dB UP), while lowering MaxE across all FSR4- modes. However, on FSR4- (:HW) Model B
+    // (1.5x Q / 2.0x P), sharing the full-width 3x3 w1 GPTQ Hessian causes a small -0.21 / -0.14 dB dip on horizontal
+    // high-frequency scenes (MoireHF / WireThin) because :HW runs 3x3 spatial convs at 2x horizontal stride.
+    // Future fix: either calibrate a dedicated :HW Hessian (or skip GPTQ on 3x3 w1 for :HW shaders only) while
+    // keeping full GPTQ for FSR4+ and 1x1 w2/w3 layers (0.000 ms GPU cost).
+    for (int i = 0; i < LS_COUNT; ++i) mirrorLayerH(lstat[i]);
+
     auto getS = [&](ActId id, int off = 0, int cnt = -1) {
         int n = (cnt > 0) ? cnt : st[id].C;
         std::vector<float> s(n);
         for (int c = 0; c < n; ++c) s[c] = st[id].getScale(off + c, hr);
         return s;
     };
-    auto qBlk = [&](const BlockWeights& bw, ActId inId, ActId s1Id, ActId hId, ActId outId) {
+    auto qBlk = [&](const BlockWeights& bw, ActId inId, ActId s1Id, ActId hId, ActId outId, int l1, int l2, int l3) {
         QuantBlock qb;
         auto inS_w1 = getS(inId, 0, bw.w1.IC);
         auto s1S    = getS(s1Id);
-        qb.w1 = quantizeConv(bw.w1, inS_w1, false, &s1S, false, nullptr);
+        qb.w1 = quantizeConv(bw.w1, inS_w1, false, &s1S, false, nullptr, nullptr, (l1 >= 0) ? &lstat[l1] : nullptr);
 
         auto inS_full = getS(inId);
         std::vector<float> w2InS = inS_full;
         for (int c = 0; c < bw.w1.OC; ++c) w2InS[c] = s1S[c];
         auto hS = getS(hId);
-        qb.w2 = quantizeConv(bw.w2, w2InS, false, &hS, true, nullptr);
+        qb.w2 = quantizeConv(bw.w2, w2InS, false, &hS, true, nullptr, nullptr, (l2 >= 0) ? &lstat[l2] : nullptr);
 
         auto outS = getS(outId);
-        qb.w3 = quantizeConv(bw.w3, hS, true, &outS, false, &inS_full);
+        qb.w3 = quantizeConv(bw.w3, hS, true, &outS, false, &inS_full, nullptr, (l3 >= 0) ? &lstat[l3] : nullptr);
         return qb;
     };
 
@@ -858,21 +1029,21 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
     auto p12S = getS(ACT_P12_OUT);
     for (int c = 0; c < 16; ++c) nm.inv_s_p12[c] = 1.0f / p12S[c];
 
-    nm.p1 = qBlk(m.p1, ACT_PRE, ACT_P1_S1, ACT_P1_H, ACT_P1_OUT);
-    nm.p2 = qBlk(m.p2, ACT_P1_OUT, ACT_P2_S1, ACT_P2_H, ACT_P2_OUT);
-    { auto inS = getS(ACT_P2_OUT), outS = getS(ACT_P3_OUT); nm.p3_dn = quantizeConv(m.p3_dn, inS, false, &outS, false, nullptr); }
-    nm.p4 = qBlk(m.p4, ACT_P3_OUT, ACT_P4_S1, ACT_P4_H, ACT_P4_OUT);
-    nm.p5 = qBlk(m.p5, ACT_P4_OUT, ACT_P5_S1, ACT_P5_H, ACT_P5_OUT);
-    { auto inS = getS(ACT_P5_OUT), outS = getS(ACT_P6_OUT); nm.p6_dn = quantizeConv(m.p6_dn, inS, false, &outS, false, nullptr); }
-    nm.p7 = qBlk(m.p7, ACT_P6_OUT, ACT_P7_S1, ACT_P7_H, ACT_P7_OUT);
-    nm.p8 = qBlk(m.p8, ACT_P7_OUT, ACT_P8_S1, ACT_P8_H, ACT_P8_OUT);
-    nm.p9 = qBlk(m.p9, ACT_P8_OUT, ACT_P9_S1, ACT_P9_H, ACT_P9_OUT);
+    nm.p1 = qBlk(m.p1, ACT_PRE, ACT_P1_S1, ACT_P1_H, ACT_P1_OUT, LS_P1_W1, LS_P1_W2, LS_P1_W3);
+    nm.p2 = qBlk(m.p2, ACT_P1_OUT, ACT_P2_S1, ACT_P2_H, ACT_P2_OUT, LS_P2_W1, LS_P2_W2, LS_P2_W3);
+    { auto inS = getS(ACT_P2_OUT), outS = getS(ACT_P3_OUT); nm.p3_dn = quantizeConv(m.p3_dn, inS, false, &outS, false, nullptr, nullptr, &lstat[LS_P3_DN]); }
+    nm.p4 = qBlk(m.p4, ACT_P3_OUT, ACT_P4_S1, ACT_P4_H, ACT_P4_OUT, LS_P4_W1, LS_P4_W2, LS_P4_W3);
+    nm.p5 = qBlk(m.p5, ACT_P4_OUT, ACT_P5_S1, ACT_P5_H, ACT_P5_OUT, LS_P5_W1, LS_P5_W2, LS_P5_W3);
+    { auto inS = getS(ACT_P5_OUT), outS = getS(ACT_P6_OUT); nm.p6_dn = quantizeConv(m.p6_dn, inS, false, &outS, false, nullptr, nullptr, &lstat[LS_P6_DN]); }
+    nm.p7 = qBlk(m.p7, ACT_P6_OUT, ACT_P7_S1, ACT_P7_H, ACT_P7_OUT, LS_P7_W1, LS_P7_W2, LS_P7_W3);
+    nm.p8 = qBlk(m.p8, ACT_P7_OUT, ACT_P8_S1, ACT_P8_H, ACT_P8_OUT, LS_P8_W1, LS_P8_W2, LS_P8_W3);
+    nm.p9 = qBlk(m.p9, ACT_P8_OUT, ACT_P9_S1, ACT_P9_H, ACT_P9_OUT, LS_P9_W1, LS_P9_W2, LS_P9_W3);
     { auto inS = getS(ACT_P9_OUT), skS = getS(ACT_P5_OUT), outS = getS(ACT_P9_UP); nm.p9_up = quantizeConv(m.p9_up, inS, false, &outS, false, &skS); }
-    nm.p10 = qBlk(m.p10, ACT_P9_UP, ACT_P10_S1, ACT_P10_H, ACT_P10_OUT);
-    nm.p11 = qBlk(m.p11, ACT_P10_OUT, ACT_P11_S1, ACT_P11_H, ACT_P11_OUT);
+    nm.p10 = qBlk(m.p10, ACT_P9_UP, ACT_P10_S1, ACT_P10_H, ACT_P10_OUT, LS_P10_W1, LS_P10_W2, LS_P10_W3);
+    nm.p11 = qBlk(m.p11, ACT_P10_OUT, ACT_P11_S1, ACT_P11_H, ACT_P11_OUT, LS_P11_W1, LS_P11_W2, LS_P11_W3);
     { auto inS = getS(ACT_P11_OUT), skS = getS(ACT_P2_OUT), outS = getS(ACT_P11_UP); nm.p11_up = quantizeConv(m.p11_up, inS, false, &outS, false, &skS); }
-    nm.p12 = qBlk(m.p12, ACT_P11_UP, ACT_P12_S1, ACT_P12_H, ACT_P12_OUT);
-    nm.pp  = qBlk(m.pp,  ACT_P12_OUT, ACT_PP_S1, ACT_PP_H, ACT_PP_OUT);
+    nm.p12 = qBlk(m.p12, ACT_P11_UP, ACT_P12_S1, ACT_P12_H, ACT_P12_OUT, LS_P12_W1, LS_P12_W2, LS_P12_W3);
+    nm.pp  = qBlk(m.pp,  ACT_P12_OUT, ACT_PP_S1, ACT_PP_H, ACT_PP_OUT, -1, -1, -1);
     {
         // Pre-fold exp2 constants: -1/ln(2) for sigmoid channels {0,1,2,3,5,6,7}, +2/ln(2) for tanh channel {4}!
         std::vector<float> lg(32, -1.4426950408889634f);
@@ -3531,9 +3702,12 @@ RWTexture2D<float3> rw_history_color        : register(u1);
 RWTexture2D<float3> rw_mlsr_output_color    : register(u2);
 RWTexture2D<half4>  rw_recurrent_0          : register(u6);
 
-groupshared uint sMem[2336];
-
 )HLSL";
+    if (halfWidth) {
+        os << "groupshared uint2 sMem[1656];\n\n";
+    } else {
+        os << "groupshared uint2 sMem[1168];\n\n";
+    }
     emitConstU4Array(os, "W1", w1Flat);
     emitConstU4Array(os, "W2", w2Flat);
     emitConstU4Array(os, "W3", w3Flat);
@@ -3549,10 +3723,13 @@ groupshared uint sMem[2336];
 half2 UH2(uint u) {
     return half2(asfloat16(uint16_t(u & 0xFFFFu)), asfloat16(uint16_t(u >> 16u)));
 }
-float3 UnpackH3(uint u0, uint u1) {
-    return float3(float(asfloat16(uint16_t(u0 & 0xFFFFu))),
-                  float(asfloat16(uint16_t(u0 >> 16u))),
-                  float(asfloat16(uint16_t(u1 & 0xFFFFu))));
+uint PH2(half2 h) {
+    return uint(asuint16(h.x)) | (uint(asuint16(h.y)) << 16u);
+}
+float3 UnpackH3(uint2 u) {
+    return float3(float(asfloat16(uint16_t(u.x & 0xFFFFu))),
+                  float(asfloat16(uint16_t(u.x >> 16u))),
+                  float(asfloat16(uint16_t(u.y & 0xFFFFu))));
 }
 float Dot16F(half2 x0, half2 x1, half2 x2, half2 x3, half2 x4, half2 x5, half2 x6, half2 x7, uint4 w0, uint4 w1, float acc) {
     acc = dot2add(x0, UH2(w0.x), acc); acc = dot2add(x1, UH2(w0.y), acc);
@@ -3567,9 +3744,8 @@ void UnpackI8ToH2(uint4 v, out half2 x0, out half2 x1, out half2 x2, out half2 x
     int4 i2 = unpack_s8s32(int8_t4_packed(v.z)); x4 = half2(i2.xy); x5 = half2(i2.zw);
     int4 i3 = unpack_s8s32(int8_t4_packed(v.w)); x6 = half2(i3.xy); x7 = half2(i3.zw);
 }
-void AccTap16F(uint4 v, uint wb, inout float4 a0, inout float4 a1, inout float4 a2, inout float4 a3) {
-    half2 x0, x1, x2, x3, x4, x5, x6, x7;
-    UnpackI8ToH2(v, x0, x1, x2, x3, x4, x5, x6, x7);
+void AccTap16H2(half2 x0, half2 x1, half2 x2, half2 x3, half2 x4, half2 x5, half2 x6, half2 x7, uint wb,
+                inout float4 a0, inout float4 a1, inout float4 a2, inout float4 a3) {
     a0.x = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W1[wb+0u],  W1[wb+1u],  a0.x);
     a0.y = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W1[wb+2u],  W1[wb+3u],  a0.y);
     a0.z = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W1[wb+4u],  W1[wb+5u],  a0.z);
@@ -3586,6 +3762,11 @@ void AccTap16F(uint4 v, uint wb, inout float4 a0, inout float4 a1, inout float4 
     a3.y = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W1[wb+26u], W1[wb+27u], a3.y);
     a3.z = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W1[wb+28u], W1[wb+29u], a3.z);
     a3.w = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W1[wb+30u], W1[wb+31u], a3.w);
+}
+void AccTap16F(uint4 v, uint wb, inout float4 a0, inout float4 a1, inout float4 a2, inout float4 a3) {
+    half2 x0, x1, x2, x3, x4, x5, x6, x7;
+    UnpackI8ToH2(v, x0, x1, x2, x3, x4, x5, x6, x7);
+    AccTap16H2(x0, x1, x2, x3, x4, x5, x6, x7, wb, a0, a1, a2, a3);
 }
 half2 Conv16to2ReLU(half2 x0, half2 x1, half2 x2, half2 x3, half2 x4, half2 x5, half2 x6, half2 x7, uint wb, float2 b) {
     float r0 = Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W2[wb+0u], W2[wb+1u], b.x);
@@ -3618,33 +3799,62 @@ float4 Conv16to4W4F(half2 x0, half2 x1, half2 x2, half2 x3, half2 x4, half2 x5, 
         Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W4[wb+4u], W4[wb+5u], b.z),
         Dot16F(x0,x1,x2,x3,x4,x5,x6,x7, W4[wb+6u], W4[wb+7u], b.w));
 }
-void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {
-    uint ty = idx / 18u;
-    uint tx = idx - ty * 18u;
-    int sx = int(gx16) + int(tx) - 1;
-    int sy = int(gy16) + int(ty) - 1;
-    uint4 v = uint4(0u, 0u, 0u, 0u);
-    if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {
 )HLSL";
     if (halfWidth) {
-        os << "        int hwW = (halfW + 1) >> 1;\n";
-        os << "        int k = sx >> 1;\n";
-        os << "        int k2 = ((sx & 1) == 0) ? max(k - 1, 0) : min(k + 1, hwW - 1);\n";
-        os << "        uint rBase = " << inBaseOverride << "u + uint(sy + 1) * " << pl.rowStride << "u;\n";
-        os << "        uint4 va = ScratchBuffer.Load4(rBase + uint(k + 1) * 16u);\n";
-        os << "        uint4 vb = ScratchBuffer.Load4(rBase + uint(k2 + 1) * 16u);\n";
-        os << "        v.x = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.x)) * 3 + unpack_s8s32(int8_t4_packed(vb.x)) + 2) >> 2));\n";
-        os << "        v.y = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.y)) * 3 + unpack_s8s32(int8_t4_packed(vb.y)) + 2) >> 2));\n";
-        os << "        v.z = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.z)) * 3 + unpack_s8s32(int8_t4_packed(vb.z)) + 2) >> 2));\n";
-        os << "        v.w = uint(pack_clamp_s8((unpack_s8s32(int8_t4_packed(va.w)) * 3 + unpack_s8s32(int8_t4_packed(vb.w)) + 2) >> 2));\n";
+        os << "void LoadHwCol(uint idx, uint gx8, uint gy16, int halfW, int halfH) {\n";
+        os << "    uint ty = idx / 10u;\n";
+        os << "    uint cx = idx - ty * 10u;\n";
+        os << "    int sy = int(gy16) + int(ty) - 1;\n";
+        os << "    int hwW = (halfW + 1) >> 1;\n";
+        os << "    uint4 v = uint4(0u, 0u, 0u, 0u);\n";
+        os << "    if (sy >= 0 && sy < halfH && hwW > 0) {\n";
+        os << "        int hwX = clamp(int(gx8) + int(cx) - 1, 0, hwW - 1);\n";
+        os << "        v = ScratchBuffer.Load4(" << inBaseOverride << "u + uint(sy + 1) * " << pl.rowStride << "u + uint(hwX + 1) * 16u);\n";
+        os << "    }\n";
+        os << "    uint b = 1296u + idx * 2u;\n";
+        os << "    sMem[b + 0u] = v.xy; sMem[b + 1u] = v.zw;\n";
+        os << "}\n";
+        os << "void ExpandHwHalf(uint idx, uint gx16, uint gy16, int halfW, int halfH) {\n";
+        os << "    uint ty = idx / 18u;\n";
+        os << "    uint tx = idx - ty * 18u;\n";
+        os << "    int sx = int(gx16) + int(tx) - 1;\n";
+        os << "    int sy = int(gy16) + int(ty) - 1;\n";
+        os << "    uint b = idx * 4u;\n";
+        os << "    if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {\n";
+        os << "        uint cxA = (tx + 1u) >> 1u;\n";
+        os << "        uint cxB = ((tx & 1u) != 0u) ? (cxA - 1u) : (cxA + 1u);\n";
+        os << "        uint ba = 1296u + (ty * 10u + cxA) * 2u;\n";
+        os << "        uint bb = 1296u + (ty * 10u + cxB) * 2u;\n";
+        os << "        uint2 a01 = sMem[ba], a23 = sMem[ba + 1u];\n";
+        os << "        uint2 b01 = sMem[bb], b23 = sMem[bb + 1u];\n";
+        os << "        half2 xa0,xa1,xa2,xa3,xa4,xa5,xa6,xa7, xb0,xb1,xb2,xb3,xb4,xb5,xb6,xb7;\n";
+        os << "        UnpackI8ToH2(uint4(a01.x, a01.y, a23.x, a23.y), xa0,xa1,xa2,xa3,xa4,xa5,xa6,xa7);\n";
+        os << "        UnpackI8ToH2(uint4(b01.x, b01.y, b23.x, b23.y), xb0,xb1,xb2,xb3,xb4,xb5,xb6,xb7);\n";
+        os << "        const half wA = half(0.75h), wB = half(0.25h);\n";
+        os << "        sMem[b + 0u] = uint2(PH2(xa0 * wA + xb0 * wB), PH2(xa1 * wA + xb1 * wB));\n";
+        os << "        sMem[b + 1u] = uint2(PH2(xa2 * wA + xb2 * wB), PH2(xa3 * wA + xb3 * wB));\n";
+        os << "        sMem[b + 2u] = uint2(PH2(xa4 * wA + xb4 * wB), PH2(xa5 * wA + xb5 * wB));\n";
+        os << "        sMem[b + 3u] = uint2(PH2(xa6 * wA + xb6 * wB), PH2(xa7 * wA + xb7 * wB));\n";
+        os << "    } else {\n";
+        os << "        sMem[b + 0u] = uint2(0u, 0u); sMem[b + 1u] = uint2(0u, 0u);\n";
+        os << "        sMem[b + 2u] = uint2(0u, 0u); sMem[b + 3u] = uint2(0u, 0u);\n";
+        os << "    }\n";
+        os << "}\n";
     } else {
+        os << "void LoadScratchElem(uint idx, uint gx16, uint gy16, int halfW, int halfH) {\n";
+        os << "    uint ty = idx / 18u;\n";
+        os << "    uint tx = idx - ty * 18u;\n";
+        os << "    int sx = int(gx16) + int(tx) - 1;\n";
+        os << "    int sy = int(gy16) + int(ty) - 1;\n";
+        os << "    uint4 v = uint4(0u, 0u, 0u, 0u);\n";
+        os << "    if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {\n";
         os << "        v = ScratchBuffer.Load4(" << inBaseOverride << "u + uint(sy + 1) * " << pl.rowStride << "u + uint(sx + 1) * 16u);\n";
+        os << "    }\n";
+        os << "    uint b = idx * 2u;\n";
+        os << "    sMem[b + 0u] = v.xy; sMem[b + 1u] = v.zw;\n";
+        os << "}\n";
     }
-    os << R"HLSL(    }
-    uint b = idx * 4u;
-    sMem[b + 0u] = v.x; sMem[b + 1u] = v.y; sMem[b + 2u] = v.z; sMem[b + 3u] = v.w;
-}
-
+    os << R"HLSL(
 [WaveSize(64)]
 [numthreads(256, 1, 1)]
 void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
@@ -3660,31 +3870,56 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     const uint lx = gtid & 15u, ly = gtid >> 4;
     const uint hx = gid.x * 16u + lx, hy = gid.y * 16u + ly;
 
-    LoadScratchElem(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));
-    if (gtid < 68u) LoadScratchElem(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));
-    GroupMemoryBarrierWithGroupSync();
-
-    float4 a0 = B1[0], a1 = B1[1], a2 = B1[2], a3 = B1[3];
-    uint4 skip0 = uint4(0,0,0,0);
-    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {
-        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {
-            uint li = ((ly + dy) * 18u + (lx + dx)) * 4u;
-            uint4 v = uint4(sMem[li], sMem[li+1u], sMem[li+2u], sMem[li+3u]);
-            if (dy == 1u && dx == 1u) skip0 = v;
-            AccTap16F(v, (dy * 3u + dx) * 32u, a0, a1, a2, a3);
-        }
-    }
 )HLSL";
+    if (halfWidth) {
+        os << "    if (gtid < 180u) LoadHwCol(gtid, gid.x * 8u, gid.y * 16u, int(halfW), int(halfH));\n"
+           << "    GroupMemoryBarrierWithGroupSync();\n"
+           << "    ExpandHwHalf(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+           << "    if (gtid < 68u) ExpandHwHalf(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+           << "    GroupMemoryBarrierWithGroupSync();\n\n"
+           << "    float4 a0 = B1[0], a1 = B1[1], a2 = B1[2], a3 = B1[3];\n"
+           << "    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n"
+           << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n"
+           << "            uint li = ((ly + dy) * 18u + (lx + dx)) * 4u;\n"
+           << "            uint2 p0 = sMem[li], p1 = sMem[li + 1u], p2 = sMem[li + 2u], p3 = sMem[li + 3u];\n"
+           << "            AccTap16H2(UH2(p0.x), UH2(p0.y), UH2(p1.x), UH2(p1.y), UH2(p2.x), UH2(p2.y), UH2(p3.x), UH2(p3.y), (dy * 3u + dx) * 32u, a0, a1, a2, a3);\n"
+           << "        }\n"
+           << "    }\n";
+    } else {
+        os << "    LoadScratchElem(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+           << "    if (gtid < 68u) LoadScratchElem(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+           << "    GroupMemoryBarrierWithGroupSync();\n\n"
+           << "    float4 a0 = B1[0], a1 = B1[1], a2 = B1[2], a3 = B1[3];\n"
+           << "    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n"
+           << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n"
+           << "            uint li = ((ly + dy) * 18u + (lx + dx)) * 2u;\n"
+           << "            uint2 v01 = sMem[li], v23 = sMem[li + 1u];\n"
+           << "            AccTap16F(uint4(v01.x, v01.y, v23.x, v23.y), (dy * 3u + dx) * 32u, a0, a1, a2, a3);\n"
+           << "        }\n"
+           << "    }\n";
+    }
     os << "    const float invG1 = " << fLit(invG1) << ";\n";
     os << R"HLSL(    a0 *= invG1; a1 *= invG1; a2 *= invG1; a3 *= invG1;
     const half2 s0 = half2(a0.xy), s1 = half2(a0.zw), s2 = half2(a1.xy), s3 = half2(a1.zw);
     const half2 s4 = half2(a2.xy), s5 = half2(a2.zw), s6 = half2(a3.xy), s7 = half2(a3.zw);
     // Stream W2->W3 in two 16ch halves -> cuts live h VGPRs in half!
-    float4 r0 = float4(unpack_s8s32(int8_t4_packed(skip0.x))) * IN_S[0] + B3[0];
-    float4 r1 = float4(unpack_s8s32(int8_t4_packed(skip0.y))) * IN_S[1] + B3[1];
-    float4 r2 = float4(unpack_s8s32(int8_t4_packed(skip0.z))) * IN_S[2] + B3[2];
-    float4 r3 = float4(unpack_s8s32(int8_t4_packed(skip0.w))) * IN_S[3] + B3[3];
-    {
+)HLSL";
+    if (halfWidth) {
+        os << "    uint liC = ((ly + 1u) * 18u + (lx + 1u)) * 4u;\n"
+           << "    uint2 sp0 = sMem[liC], sp1 = sMem[liC + 1u], sp2 = sMem[liC + 2u], sp3 = sMem[liC + 3u];\n"
+           << "    float4 r0 = float4(UH2(sp0.x), UH2(sp0.y)) * IN_S[0] + B3[0];\n"
+           << "    float4 r1 = float4(UH2(sp1.x), UH2(sp1.y)) * IN_S[1] + B3[1];\n"
+           << "    float4 r2 = float4(UH2(sp2.x), UH2(sp2.y)) * IN_S[2] + B3[2];\n"
+           << "    float4 r3 = float4(UH2(sp3.x), UH2(sp3.y)) * IN_S[3] + B3[3];\n";
+    } else {
+        os << "    uint liC = ((ly + 1u) * 18u + (lx + 1u)) * 2u;\n"
+           << "    uint2 sk01 = sMem[liC], sk23 = sMem[liC + 1u];\n"
+           << "    float4 r0 = float4(unpack_s8s32(int8_t4_packed(sk01.x))) * IN_S[0] + B3[0];\n"
+           << "    float4 r1 = float4(unpack_s8s32(int8_t4_packed(sk01.y))) * IN_S[1] + B3[1];\n"
+           << "    float4 r2 = float4(unpack_s8s32(int8_t4_packed(sk23.x))) * IN_S[2] + B3[2];\n"
+           << "    float4 r3 = float4(unpack_s8s32(int8_t4_packed(sk23.y))) * IN_S[3] + B3[3];\n";
+    }
+    os << R"HLSL(    {
         half2 h0 = Conv16to2ReLU(s0,s1,s2,s3,s4,s5,s6,s7,  0u, B2[0].xy);
         half2 h1 = Conv16to2ReLU(s0,s1,s2,s3,s4,s5,s6,s7,  4u, B2[0].zw);
         half2 h2 = Conv16to2ReLU(s0,s1,s2,s3,s4,s5,s6,s7,  8u, B2[1].xy);
@@ -3771,9 +4006,8 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     } else {
         os << "            float3 tc = max(log2(rawC * exp150 + 1.0f) * K_LOG_SCALE, 0.0f);\n";
     }
-    os << R"HLSL(            int b = idx * 2;
-            sMem[b + 0] = uint(asuint16(half(tc.x))) | (uint(asuint16(half(tc.y))) << 16u);
-            sMem[b + 1] = uint(asuint16(half(tc.z)));
+    os << R"HLSL(            sMem[idx] = uint2(uint(asuint16(half(tc.x))) | (uint(asuint16(half(tc.y))) << 16u),
+                              uint(asuint16(half(tc.z))));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -3786,8 +4020,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
         [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
             uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
             float4 kp = float4(spKer[sp]);
-            float e2  = exp2(kp.x);
-            float rho = (e2 - 1.0f) / (e2 + 1.0f);
+            float rho = 1.0f - 2.0f * rcp(exp2(kp.x) + 1.0f);
             float gx  = 2.0f / (exp2(kp.y) + 1.0f);
             float gy  = 2.0f / (exp2(kp.z) + 1.0f);
             float gx2 = (gx * gx) * K_GAUSS, gy2 = (gy * gy) * K_GAUSS;
@@ -3807,13 +4040,12 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
             [unroll] for (int ky = -1; ky <= 1; ++ky) {
                 float fy = (float(uint(iy + ky)) - cy) * scale.y;
                 float fy_cxy = fy * cxy, fy2_g = (fy * fy) * gy2;
-                int li = rowBase * 2;
                 float w0 = exp2((fy_cxy + fx0_g) * fx0 + fy2_g);
-                float3 c0 = UnpackH3(sMem[li],     sMem[li + 1]);
+                float3 c0 = UnpackH3(sMem[rowBase]);
                 float w1 = exp2((fy_cxy + fx1_g) * fx1 + fy2_g);
-                float3 c1 = UnpackH3(sMem[li + 2], sMem[li + 3]);
+                float3 c1 = UnpackH3(sMem[rowBase + 1]);
                 float w2 = exp2((fy_cxy + fx2_g) * fx2 + fy2_g);
-                float3 c2 = UnpackH3(sMem[li + 4], sMem[li + 5]);
+                float3 c2 = UnpackH3(sMem[rowBase + 2]);
                 sumC += c0 * w0 + c1 * w1 + c2 * w2;
                 sumW += w0 + w1 + w2;
                 rowBase += lrW;
@@ -3847,8 +4079,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
         [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
             uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
             float4 kp = float4(spKer[sp]);
-            float e2  = exp2(kp.x);
-            float rho = (e2 - 1.0f) / (e2 + 1.0f);
+            float rho = 1.0f - 2.0f * rcp(exp2(kp.x) + 1.0f);
             float gx  = 2.0f / (exp2(kp.y) + 1.0f);
             float gy  = 2.0f / (exp2(kp.z) + 1.0f);
             float gx2 = (gx * gx) * K_GAUSS, gy2 = (gy * gy) * K_GAUSS;
@@ -4247,9 +4478,8 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     } else {
         os << "            float3 tc = max(log2(rawC * exp150 + 1.0f) * K_LOG_SCALE, 0.0f);\n";
     }
-    os << R"HLSL(            int b = idx * 2;
-            sMem[b + 0] = uint(asuint16(half(tc.x))) | (uint(asuint16(half(tc.y))) << 16u);
-            sMem[b + 1] = uint(asuint16(half(tc.z)));
+    os << R"HLSL(            sMem[idx] = uint2(uint(asuint16(half(tc.x))) | (uint(asuint16(half(tc.y))) << 16u),
+                              uint(asuint16(half(tc.z))));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -4262,8 +4492,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
         [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
             uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
             float4 kp = float4(spKer[sp]);
-            float e2  = exp2(kp.x);
-            float rho = (e2 - 1.0f) / (e2 + 1.0f);
+            float rho = 1.0f - 2.0f * rcp(exp2(kp.x) + 1.0f);
             float gx  = 2.0f / (exp2(kp.y) + 1.0f);
             float gy  = 2.0f / (exp2(kp.z) + 1.0f);
             float gx2 = (gx * gx) * K_GAUSS, gy2 = (gy * gy) * K_GAUSS;
@@ -4283,13 +4512,12 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
             [unroll] for (int ky = -1; ky <= 1; ++ky) {
                 float fy = (float(uint(iy + ky)) - cy) * scale.y;
                 float fy_cxy = fy * cxy, fy2_g = (fy * fy) * gy2;
-                int li = rowBase * 2;
                 float w0 = exp2((fy_cxy + fx0_g) * fx0 + fy2_g);
-                float3 c0 = UnpackH3(sMem[li],     sMem[li + 1]);
+                float3 c0 = UnpackH3(sMem[rowBase]);
                 float w1 = exp2((fy_cxy + fx1_g) * fx1 + fy2_g);
-                float3 c1 = UnpackH3(sMem[li + 2], sMem[li + 3]);
+                float3 c1 = UnpackH3(sMem[rowBase + 1]);
                 float w2 = exp2((fy_cxy + fx2_g) * fx2 + fy2_g);
-                float3 c2 = UnpackH3(sMem[li + 4], sMem[li + 5]);
+                float3 c2 = UnpackH3(sMem[rowBase + 2]);
                 sumC += c0 * w0 + c1 * w1 + c2 * w2;
                 sumW += w0 + w1 + w2;
                 rowBase += lrW;
@@ -4323,8 +4551,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
         [unroll] for (uint sp = 0u; sp < 4u; ++sp) {
             uint ox = (hx << 1) | (sp & 1u), oy = (hy << 1) | (sp >> 1);
             float4 kp = float4(spKer[sp]);
-            float e2  = exp2(kp.x);
-            float rho = (e2 - 1.0f) / (e2 + 1.0f);
+            float rho = 1.0f - 2.0f * rcp(exp2(kp.x) + 1.0f);
             float gx  = 2.0f / (exp2(kp.y) + 1.0f);
             float gy  = 2.0f / (exp2(kp.z) + 1.0f);
             float gx2 = (gx * gx) * K_GAUSS, gy2 = (gy * gy) * K_GAUSS;
