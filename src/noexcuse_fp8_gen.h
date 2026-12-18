@@ -430,9 +430,12 @@ struct NoExcuseModel {
     float   odd_pw_w[16][32]; // Turbo Odd-frame PWLin [x0, ReLU(x0)] -> p12 (closed-form Ridge)
     float   odd_pw_b[16];
     QuantBlock p1, p2, p4, p5, p7, p8, p9, p10, p11, p12, pp;
+    // Dedicated FSR4- (:HW) blocks: share 1x1 GPTQ w2/w3, use spatial-stride-safe Q3 MSE on 3x3 w1 & 2x2 dn!
+    QuantBlock p1_hw, p2_hw, p4_hw, p5_hw, p7_hw, p8_hw, p9_hw, p10_hw, p11_hw, p12_hw;
     QuantBlock p1_flat; // Zero-sawtooth flat 3-pass FSR4- (prepass -> pass1_flat -> postpass)
     std::vector<float> s_pre, s_p1_h, s_p12;
     QuantConv  p3_dn, p6_dn, p9_up, p11_up, pp_w4;
+    QuantConv  p3_dn_hw, p6_dn_hw;
     // Hybrid Internal-FP16 blocks (exact FP8 weights + ScratchBuffer INT8 scales!)
     FP16Block   p1_f16, p2_f16, p12_f16, pp_f16;
     ConvWeights pp_w4_f16;
@@ -989,13 +992,6 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
         }
     }
 
-    // TODO(FSR4- :HW Model B GPTQ):
-    // Full-width GPTQ (damp=0.05) improves FSR4+ across all modes (+0.68 dB Perf, +0.67 dB UP, +1.19 dB Static 16f)
-    // and FSR4- Model A (+0.69 dB UP), while lowering MaxE across all FSR4- modes. However, on FSR4- (:HW) Model B
-    // (1.5x Q / 2.0x P), sharing the full-width 3x3 w1 GPTQ Hessian causes a small -0.21 / -0.14 dB dip on horizontal
-    // high-frequency scenes (MoireHF / WireThin) because :HW runs 3x3 spatial convs at 2x horizontal stride.
-    // Future fix: either calibrate a dedicated :HW Hessian (or skip GPTQ on 3x3 w1 for :HW shaders only) while
-    // keeping full GPTQ for FSR4+ and 1x1 w2/w3 layers (0.000 ms GPU cost).
     for (int i = 0; i < LS_COUNT; ++i) mirrorLayerH(lstat[i]);
 
     auto getS = [&](ActId id, int off = 0, int cnt = -1) {
@@ -1020,6 +1016,18 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
         qb.w3 = quantizeConv(bw.w3, hS, true, &outS, false, &inS_full, nullptr, (l3 >= 0) ? &lstat[l3] : nullptr);
         return qb;
     };
+    // FSR4- (:HW) runs 3x3 spatial convs at 2x horizontal stride. On Model B (1.5x/2.0x), full-width spatial
+    // cross-tap GPTQ hurts horizontal high-frequency scenes (MoireHF/Checker), whereas 1x1 channel-only GPTQ (w2/w3)
+    // transfers cleanly (+0.23 dB Q / +0.12 dB P). On Model A (3.0x UP), the 3x LR input is already horizontally
+    // band-limited, so full GPTQ wins by +0.24 dB (+0.69 dB over Q3) on :HW as well!
+    auto qBlkHw = [&](const QuantBlock& fullQb, const BlockWeights& bw, ActId inId, ActId s1Id) {
+        if (isModelA) return fullQb;
+        QuantBlock qb = fullQb;
+        auto inS_w1 = getS(inId, 0, bw.w1.IC);
+        auto s1S    = getS(s1Id);
+        qb.w1 = quantizeConv(bw.w1, inS_w1, false, &s1S, false, nullptr, nullptr, nullptr);
+        return qb;
+    };
 
     NoExcuseModel nm{};
     memcpy(nm.pre_raw, m.pre_raw, 1024);
@@ -1031,10 +1039,14 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
 
     nm.p1 = qBlk(m.p1, ACT_PRE, ACT_P1_S1, ACT_P1_H, ACT_P1_OUT, LS_P1_W1, LS_P1_W2, LS_P1_W3);
     nm.p2 = qBlk(m.p2, ACT_P1_OUT, ACT_P2_S1, ACT_P2_H, ACT_P2_OUT, LS_P2_W1, LS_P2_W2, LS_P2_W3);
-    { auto inS = getS(ACT_P2_OUT), outS = getS(ACT_P3_OUT); nm.p3_dn = quantizeConv(m.p3_dn, inS, false, &outS, false, nullptr, nullptr, &lstat[LS_P3_DN]); }
+    { auto inS = getS(ACT_P2_OUT), outS = getS(ACT_P3_OUT);
+      nm.p3_dn    = quantizeConv(m.p3_dn, inS, false, &outS, false, nullptr, nullptr, &lstat[LS_P3_DN]);
+      nm.p3_dn_hw = isModelA ? nm.p3_dn : quantizeConv(m.p3_dn, inS, false, &outS, false, nullptr, nullptr, nullptr); }
     nm.p4 = qBlk(m.p4, ACT_P3_OUT, ACT_P4_S1, ACT_P4_H, ACT_P4_OUT, LS_P4_W1, LS_P4_W2, LS_P4_W3);
     nm.p5 = qBlk(m.p5, ACT_P4_OUT, ACT_P5_S1, ACT_P5_H, ACT_P5_OUT, LS_P5_W1, LS_P5_W2, LS_P5_W3);
-    { auto inS = getS(ACT_P5_OUT), outS = getS(ACT_P6_OUT); nm.p6_dn = quantizeConv(m.p6_dn, inS, false, &outS, false, nullptr, nullptr, &lstat[LS_P6_DN]); }
+    { auto inS = getS(ACT_P5_OUT), outS = getS(ACT_P6_OUT);
+      nm.p6_dn    = quantizeConv(m.p6_dn, inS, false, &outS, false, nullptr, nullptr, &lstat[LS_P6_DN]);
+      nm.p6_dn_hw = isModelA ? nm.p6_dn : quantizeConv(m.p6_dn, inS, false, &outS, false, nullptr, nullptr, nullptr); }
     nm.p7 = qBlk(m.p7, ACT_P6_OUT, ACT_P7_S1, ACT_P7_H, ACT_P7_OUT, LS_P7_W1, LS_P7_W2, LS_P7_W3);
     nm.p8 = qBlk(m.p8, ACT_P7_OUT, ACT_P8_S1, ACT_P8_H, ACT_P8_OUT, LS_P8_W1, LS_P8_W2, LS_P8_W3);
     nm.p9 = qBlk(m.p9, ACT_P8_OUT, ACT_P9_S1, ACT_P9_H, ACT_P9_OUT, LS_P9_W1, LS_P9_W2, LS_P9_W3);
@@ -1043,6 +1055,16 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
     nm.p11 = qBlk(m.p11, ACT_P10_OUT, ACT_P11_S1, ACT_P11_H, ACT_P11_OUT, LS_P11_W1, LS_P11_W2, LS_P11_W3);
     { auto inS = getS(ACT_P11_OUT), skS = getS(ACT_P2_OUT), outS = getS(ACT_P11_UP); nm.p11_up = quantizeConv(m.p11_up, inS, false, &outS, false, &skS); }
     nm.p12 = qBlk(m.p12, ACT_P11_UP, ACT_P12_S1, ACT_P12_H, ACT_P12_OUT, LS_P12_W1, LS_P12_W2, LS_P12_W3);
+    nm.p1_hw  = qBlkHw(nm.p1,  m.p1,  ACT_PRE,     ACT_P1_S1);
+    nm.p2_hw  = qBlkHw(nm.p2,  m.p2,  ACT_P1_OUT,  ACT_P2_S1);
+    nm.p4_hw  = qBlkHw(nm.p4,  m.p4,  ACT_P3_OUT,  ACT_P4_S1);
+    nm.p5_hw  = qBlkHw(nm.p5,  m.p5,  ACT_P4_OUT,  ACT_P5_S1);
+    nm.p7_hw  = qBlkHw(nm.p7,  m.p7,  ACT_P6_OUT,  ACT_P7_S1);
+    nm.p8_hw  = qBlkHw(nm.p8,  m.p8,  ACT_P7_OUT,  ACT_P8_S1);
+    nm.p9_hw  = qBlkHw(nm.p9,  m.p9,  ACT_P8_OUT,  ACT_P9_S1);
+    nm.p10_hw = qBlkHw(nm.p10, m.p10, ACT_P9_UP,   ACT_P10_S1);
+    nm.p11_hw = qBlkHw(nm.p11, m.p11, ACT_P10_OUT, ACT_P11_S1);
+    nm.p12_hw = qBlkHw(nm.p12, m.p12, ACT_P11_UP,  ACT_P12_S1);
     nm.pp  = qBlk(m.pp,  ACT_P12_OUT, ACT_PP_S1, ACT_PP_H, ACT_PP_OUT, -1, -1, -1);
     {
         // Pre-fold exp2 constants: -1/ln(2) for sigmoid channels {0,1,2,3,5,6,7}, +2/ln(2) for tanh channel {4}!

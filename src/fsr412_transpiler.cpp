@@ -556,7 +556,7 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
             if (ok && turboMode) {
-                ok = noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, hwHlsl, true) &&
+                ok = noexcuse::generatePass3HLSL(neModel.p3_dn_hw, cs.is1080p, hwHlsl, true) &&
                      runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                      addHwEntry(cs, flags, fullTag, hwCso, true);
             }
@@ -566,7 +566,7 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
             if (ok && turboMode) {
-                ok = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, hwHlsl, true) &&
+                ok = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn_hw, cs.is1080p, hwHlsl, true) &&
                      runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                      addHwEntry(cs, flags, fullTag, hwCso, true);
             }
@@ -575,7 +575,7 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
             if (ok && turboMode) {
-                ok = noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, hwHlsl, true) &&
+                ok = noexcuse::generatePass64HLSL(neModel.p7_hw, cs.name.c_str(), false, cs.is1080p, hwHlsl, true) &&
                      runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                      addHwEntry(cs, flags, fullTag, hwCso, true);
             }
@@ -584,7 +584,7 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
             if (ok && turboMode) {
-                ok = noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, hwHlsl, true) &&
+                ok = noexcuse::generatePass64HLSL(neModel.p8_hw, cs.name.c_str(), true, cs.is1080p, hwHlsl, true) &&
                      runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                      addHwEntry(cs, flags, fullTag, hwCso, true);
             }
@@ -593,7 +593,7 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
             if (ok && turboMode) {
-                ok = noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, hwHlsl, true) &&
+                ok = noexcuse::generatePass9HLSL(neModel.p9_hw, neModel.p9_up, cs.is1080p, hwHlsl, true) &&
                      runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                      addHwEntry(cs, flags, fullTag, hwCso, true);
             }
@@ -609,7 +609,7 @@ int main(int argc, char** argv) {
                 ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             }
             if (ok && turboMode) {
-                ok = noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true) &&
+                ok = noexcuse::generatePass11HLSL(neModel.p11_hw, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true) &&
                      runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                      addHwEntry(cs, flags, fullTag, hwCso, true);
             }
@@ -634,26 +634,30 @@ int main(int argc, char** argv) {
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass1" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass2" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass12") {
-                    const auto& qb = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1
-                                   : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2 : neModel.p12;
+                    const auto& qb   = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1
+                                     : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2 : neModel.p12;
+                    const auto& qbHw = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1_hw
+                                     : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2_hw : neModel.p12_hw;
                     if (noexcuse::generatePass16HLSL(qb, pl, genHlsl, false)) {
                         ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
                     }
                     if (ok && turboMode) {
-                        ok = noexcuse::generatePass16HLSL(qb, pl, hwHlsl, true) &&
+                        ok = noexcuse::generatePass16HLSL(qbHw, pl, hwHlsl, true) &&
                              runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                              addHwEntry(cs, flags, fullTag, hwCso, true);
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass4" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass5" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass10") {
-                    const auto& qb = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4
-                                   : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5 : neModel.p10;
+                    const auto& qb   = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4
+                                     : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5 : neModel.p10;
+                    const auto& qbHw = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4_hw
+                                     : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5_hw : neModel.p10_hw;
                     if (noexcuse::generatePass32HLSL(qb, pl, genHlsl, false)) {
                         ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
                     }
                     if (ok && turboMode) {
-                        ok = noexcuse::generatePass32HLSL(qb, pl, hwHlsl, true) &&
+                        ok = noexcuse::generatePass32HLSL(qbHw, pl, hwHlsl, true) &&
                              runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
                              addHwEntry(cs, flags, fullTag, hwCso, true);
                     }
