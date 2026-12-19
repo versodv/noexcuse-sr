@@ -12,3 +12,6 @@ EXPORTS
     NoExcuseSR_GetSharpness
     NoExcuseSR_SetSharpness
     NoExcuseSR_GetGameSharpness
+    NoExcuseSR_MenuGetCount
+    NoExcuseSR_MenuGetRow
+    NoExcuseSR_MenuAction

@@ -563,7 +563,7 @@ static bool ensureInit() {
         if (sh < 0) snprintf(shBuf, sizeof(shBuf), "Auto");
         else if (sh == 0) snprintf(shBuf, sizeof(shBuf), "Off");
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.1.2 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.1.3 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
             coreSource.c_str(),
             (g_srMode.load(std::memory_order_relaxed) == 1) ? "FSR4- (Half-Width 12P)" : "FSR4+ (Exact Hybrid)",
@@ -1550,6 +1550,180 @@ int NoExcuseSR_SetSharpness(int pct) {
 
 int NoExcuseSR_GetGameSharpness() {
     return g_gameSharpness.load(std::memory_order_relaxed);
+}
+
+// Versioned data-driven menu C ABI v1 (eliminates cross-repo updates when SR adds/edits rows)
+static constexpr int NE_SR_MENU_MAX_ROWS = 6;
+
+enum NoExcuseMenuRowKind : uint32_t {
+    NE_MENU_KIND_SEGMENTS = 0, // 2..4 segmented pills (optLabels[0..optCount-1], activeOpt)
+    NE_MENU_KIND_STEPPER  = 1, // [-] [valueText] [+] + optional [resetLabel]
+    NE_MENU_KIND_TOGGLE   = 2, // [toggle switch] [valueText] (activeOpt: 0=Off, 1=On)
+};
+
+enum NoExcuseMenuAction : int32_t {
+    NE_MENU_ACT_LEFT       = 0, // Left arrow or '-' button
+    NE_MENU_ACT_RIGHT      = 1, // Right arrow or '+' button
+    NE_MENU_ACT_ENTER      = 2, // Enter key, toggle click, or stepper value pill click (param=1 for click, 0 for key)
+    NE_MENU_ACT_RESET      = 3, // Optional reset/Auto button click (STEPPER)
+    NE_MENU_ACT_SELECT_OPT = 4, // Direct segmented pill click (param = option index 0..3)
+    NE_MENU_ACT_DIGIT      = 5, // Digit key pressed (param = 0..9)
+};
+
+enum NoExcuseMenuAccent : uint8_t {
+    NE_MENU_ACCENT_AUTO = 0, // Default (pink/cyan/gold per option)
+    NE_MENU_ACCENT_PINK = 1,
+    NE_MENU_ACCENT_CYAN = 2,
+    NE_MENU_ACCENT_GOLD = 3,
+};
+
+struct NoExcuseMenuRowV1 {
+    uint32_t structSize;        // sizeof(NoExcuseMenuRowV1) == 272
+    uint32_t kind;              // NoExcuseMenuRowKind
+    char     label[20];         // Left column label (e.g. "SR Mode", "RCAS")
+    char     valueText[40];     // STEPPER center pill text or TOGGLE status text
+    char     resetLabel[16];    // Optional STEPPER 4th button (e.g. "Auto"; empty = hidden)
+    int32_t  optCount;          // SEGMENTS: 2..4
+    int32_t  activeOpt;         // SEGMENTS: active pill idx; TOGGLE: 0/1; STEPPER: <0 auto, 0 off, >0 active
+    char     optLabels[4][16];  // SEGMENTS: pill labels
+    uint8_t  accent;            // NoExcuseMenuAccent
+    uint8_t  resetActive;       // STEPPER: non-zero highlights reset button
+    uint8_t  showToastOnChange; // Non-zero: FG shows brief toast when changed
+    uint8_t  reserved;
+    char     tooltip[112];      // Dynamic footer tooltip (may vary with hoverSub)
+};
+static_assert(sizeof(NoExcuseMenuRowV1) == 272, "NoExcuseMenuRowV1 ABI size mismatch");
+
+int NoExcuseSR_MenuGetCount() {
+    ensureInit();
+    return (g_hasTurboOdd ? 1 : 0) + 1;
+}
+
+int NoExcuseSR_MenuGetRow(int index, int hoverSub, NoExcuseMenuRowV1* outRow) {
+    ensureInit();
+    if (!outRow || outRow->structSize != sizeof(NoExcuseMenuRowV1)) return 0;
+    const uint32_t savedSize = outRow->structSize;
+    memset(outRow, 0, sizeof(NoExcuseMenuRowV1));
+    outRow->structSize = savedSize;
+
+    const int rcasIdx = g_hasTurboOdd ? 1 : 0;
+    if (g_hasTurboOdd && index == 0) {
+        const int curMode = NoExcuseSR_GetMode();
+        const int showSr  = (hoverSub == 0 || hoverSub == 1) ? hoverSub : curMode;
+        outRow->kind = NE_MENU_KIND_SEGMENTS;
+        snprintf(outRow->label, sizeof(outRow->label), "SR Mode");
+        outRow->optCount = 2;
+        outRow->activeOpt = curMode;
+        snprintf(outRow->optLabels[0], sizeof(outRow->optLabels[0]), "FSR4+");
+        snprintf(outRow->optLabels[1], sizeof(outRow->optLabels[1]), "FSR4-");
+        outRow->accent = (showSr == 1) ? NE_MENU_ACCENT_CYAN : NE_MENU_ACCENT_PINK;
+        outRow->showToastOnChange = 1;
+        if (showSr == 1) {
+            snprintf(outRow->tooltip, sizeof(outRow->tooltip),
+                     "FSR4-: Better Performance (-32%% to -41%% GPU time, flat frametime)");
+        } else {
+            snprintf(outRow->tooltip, sizeof(outRow->tooltip),
+                     "FSR4+: Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)");
+        }
+        return 1;
+    }
+
+    if (index == rcasIdx) {
+        const int curSh  = NoExcuseSR_GetSharpness();
+        const int gameSh = NoExcuseSR_GetGameSharpness();
+        outRow->kind = NE_MENU_KIND_STEPPER;
+        snprintf(outRow->label, sizeof(outRow->label), "RCAS");
+        snprintf(outRow->resetLabel, sizeof(outRow->resetLabel), "Auto");
+        outRow->activeOpt = curSh;
+        outRow->resetActive = (curSh < 0) ? 1 : 0;
+        outRow->accent = NE_MENU_ACCENT_GOLD;
+        outRow->showToastOnChange = 0;
+        if (curSh < 0) {
+            if (gameSh < 0)       snprintf(outRow->valueText, sizeof(outRow->valueText), "Auto");
+            else if (gameSh == 0) snprintf(outRow->valueText, sizeof(outRow->valueText), "Auto (Off)");
+            else                  snprintf(outRow->valueText, sizeof(outRow->valueText), "Auto (%d%%)", gameSh);
+        } else if (curSh == 0) {
+            snprintf(outRow->valueText, sizeof(outRow->valueText), "Off (Forced)");
+        } else {
+            snprintf(outRow->valueText, sizeof(outRow->valueText), "%d%% (RCAS)", curSh);
+        }
+        if (gameSh < 0) {
+            snprintf(outRow->tooltip, sizeof(outRow->tooltip),
+                     "FSR RCAS (L/R): Pre-HUD sharpening override (Game: waiting...)");
+        } else if (gameSh == 0) {
+            snprintf(outRow->tooltip, sizeof(outRow->tooltip),
+                     "FSR RCAS (L/R): Pre-HUD sharpening override (Game sends: OFF)");
+        } else {
+            snprintf(outRow->tooltip, sizeof(outRow->tooltip),
+                     "FSR RCAS (L/R): Pre-HUD sharpening override (Game sends: %d%%)", gameSh);
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
+int NoExcuseSR_MenuAction(int index, int action, int param) {
+    ensureInit();
+    const int rcasIdx = g_hasTurboOdd ? 1 : 0;
+    if (g_hasTurboOdd && index == 0) {
+        int cur = NoExcuseSR_GetMode();
+        int next = cur;
+        switch (action) {
+            case NE_MENU_ACT_LEFT:
+            case NE_MENU_ACT_RIGHT:
+            case NE_MENU_ACT_ENTER:
+                next = cur ? 0 : 1;
+                break;
+            case NE_MENU_ACT_SELECT_OPT:
+                if (param == 0 || param == 1) next = param;
+                break;
+            case NE_MENU_ACT_DIGIT:
+                if (param == 1) next = 0;
+                else if (param == 2) next = 1;
+                break;
+            default:
+                break;
+        }
+        if (next != cur) {
+            NoExcuseSR_SetMode(next);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (index == rcasIdx) {
+        int cur = NoExcuseSR_GetSharpness();
+        int next = cur;
+        switch (action) {
+            case NE_MENU_ACT_LEFT:
+                next = sr_ov::Canvas::stepSharpness(cur, -1);
+                break;
+            case NE_MENU_ACT_RIGHT:
+                next = sr_ov::Canvas::stepSharpness(cur, +1);
+                break;
+            case NE_MENU_ACT_RESET:
+                next = -1;
+                break;
+            case NE_MENU_ACT_ENTER:
+                next = (param != 0)
+                    ? ((cur < 0) ? 0 : ((cur == 0) ? 30 : -1))
+                    : ((cur < 0) ? 0 : -1);
+                break;
+            case NE_MENU_ACT_DIGIT:
+                if (param == 0) next = 0;
+                break;
+            default:
+                break;
+        }
+        if (next != cur) {
+            NoExcuseSR_SetSharpness(next);
+            return 1;
+        }
+        return 0;
+    }
+
+    return 0;
 }
 
 } // extern "C"
