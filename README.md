@@ -6,6 +6,9 @@ Hybrid FP16+INT8 (`FSR4+`) and Flat Half-Width 12-Pass U-Net (`FSR4-`) Super Res
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![NoExcuse-FG Compatible](https://img.shields.io/badge/NoExcuse--FG-v1.5.7.7%2B%20ABI%20v1%20Menu-00d4ff)](https://github.com/versodv/noexcuse-fg)
 
+> [!IMPORTANT]
+> **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
+
 NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy (supporting both **Modular** `amd_fidelityfx_upscaler_dx12.dll` and **Monolithic** single-DLL `amd_fidelityfx_dx12.dll` games). Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers with per-layer **GPTQ Hessian error compensation**, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) into a shared PC cache (`%LOCALAPPDATA%\FSR412_RDNA3_Opt\`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching (`FSR4+`/`FSR4-` + pre-HUD `RCAS` sharpness) and automatic single-menu integration with [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg).
 
 > [!CAUTION]
