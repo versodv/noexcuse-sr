@@ -9,7 +9,7 @@ Hybrid FP16+INT8 (`FSR4+`) and Flat Half-Width 12-Pass U-Net (`FSR4-`) Super Res
 > [!IMPORTANT]
 > **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
 
-NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy (supporting both **Modular** `amd_fidelityfx_upscaler_dx12.dll` and **Monolithic** single-DLL `amd_fidelityfx_dx12.dll` games). Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers with per-layer **GPTQ Hessian error compensation**, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) into a shared PC cache (`%LOCALAPPDATA%\FSR412_RDNA3_Opt\`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching (`FSR4+`/`FSR4-` + pre-HUD `RCAS` sharpness) and automatic single-menu integration with [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg). While `FSR4+` targets higher fidelity than stock AMD `FSR4-i8`, **`FSR4-` trades image fidelity (scoring below stock AMD `FSR4-i8` in PSNR) for maximum GPU time reduction**.
+NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy (supporting both **Modular** `amd_fidelityfx_upscaler_dx12.dll` and **Monolithic** single-DLL `amd_fidelityfx_dx12.dll` games). Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers with per-layer **GPTQ Hessian error compensation**, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) into a shared PC cache (`%LOCALAPPDATA%\FSR412_RDNA3_Opt\`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching (`FSR4+`/`FSR4-` + pre-HUD `RCAS` sharpness) and automatic single-menu integration with [NoExcuse-FG v1.5.7.7+](https://github.com/versodv/noexcuse-fg) (`NoExcuseSR_Menu*` ABI v1; legacy exports remain compatible with `v1.5.7.2+` for `SR Mode` and `v1.5.7.5+` for legacy `RCAS`). While `FSR4+` targets higher fidelity than stock AMD `FSR4-i8`, **`FSR4-` trades image fidelity (scoring below stock AMD `FSR4-i8` in PSNR) for maximum GPU time reduction**.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do not use NoExcuse-SR in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -32,7 +32,7 @@ NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX D
 *Note on `720p Quality`: At very low output resolution (1280×720), fixed pass overhead makes `FSR4+` slightly slower than Stock (0.563 vs 0.545 ms, +3.2% time), while `FSR4-` still cuts GPU time by −14.6% (0.465 ms). All 1080p–4K modes are faster in both `FSR4+` and `FSR4-`.*
 
 ### Coexistence with NoExcuse-FG & Live Pre-HUD RCAS Sharpness
-- **With [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg/releases/latest):** NoExcuse-SR detects `NoExcuseFG_HasMenu` automatically, hides its standalone overlay, and exposes both `SR Mode: [FSR4+] [FSR4-]` and **`RCAS: [-] [Auto/Off/10–100%] [+] [Auto]`** inside NoExcuse-FG's `[Home]` menu (for both Modular and Monolithic games).
+- **With [NoExcuse-FG v1.5.7.7+](https://github.com/versodv/noexcuse-fg/releases/latest) (ABI v1 Menu):** NoExcuse-SR detects `NoExcuseFG_HasMenu` automatically, hides its standalone overlay, and exposes both `SR Mode: [FSR4+] [FSR4-]` and **`RCAS: [-] [Auto/Off/10–100%] [+] [Auto]`** inside NoExcuse-FG's decoupled `[Home]` menu via `NoExcuseSR_Menu*` ABI v1 (for both Modular and Monolithic games). Backwards compatible with legacy `NoExcuse-FG` exports (`v1.5.7.2+` for `SR Mode`, `v1.5.7.5+` for legacy `RCAS`).
 - **Standalone (NoExcuse-SR only):** Press `Home` to open the post-DWM `UpdateLayeredWindow` menu (0.000 ms GPU, 0 DXGI/D3D12 hooks — unaffected by game motion blur, bloom, ACES tonemapping, or HDR10 PQ) to switch `FSR4+ / FSR4-` and pre-HUD `RCAS` sharpness live. Selections persist in `noexcuse_sr.ini` (`Mode=...`, `Sharpness=Auto|Off|10..100`).
 
 ---
@@ -70,7 +70,7 @@ Percentages below report **GPU time reduction** (`(new − stock) / stock`), alo
 | UW 3440×1440 Quality | 2293×960 → 3440×1440 | 2.394 ms | 1.920 ms | **−19.8%** | 1.417 ms | **−40.8%** (1.69×) | 1.408 / 1.414 ms |
 | 4K Performance | 1920×1080 → 2160p | 3.709 ms | 2.967 ms | **−20.0%** | 2.194 ms | **−40.9%** (1.69×) | 2.183 / 2.191 ms |
 
-### 3. Combined NoExcuse-SR + NoExcuse-FG v1.5.7.2 GPU Time (RX 7800 XT)
+### 3. Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 GPU Time (RX 7800 XT)
 Measured live on the same DX12 command list (`bench_sr_fg_combined.exe`, 20 warm + 50 meas median, 2× MLFG at 100% scale, `HUDLess=YES`):
 
 | Resolution & Preset | Configuration | SR GPU Time | MLFG GPU Time | Total (SR + FG) | Combined Delta |
@@ -83,6 +83,7 @@ Measured live on the same DX12 command list (`bench_sr_fg_combined.exe`, 20 warm
 | 4K Performance + 2× MLFG | `FSR4-` + NoExcuse-FG | 2.079 ms | 2.540 ms | 4.621 ms | **−1.366 ms (−22.8%)** |
 
 *MLFG compute time remains unchanged across all three SR modes (0.000–0.008 ms variance), confirming zero runtime interference between NoExcuse-SR and NoExcuse-FG.*
+*Note: Measured with NoExcuse-SR `v2.1.0` + NoExcuse-FG `v1.5.7.2`; does not include `NoExcuse-SR v2.1.2+` postpass and `FSR4-` loader speedups.*
 
 - **Game Flag Coverage (`verify_all_flags_proxy.exe`):** 24/24 real-world flag permutations PASS in both `FSR4+` and `FSR4-` (14/14 patched, 0 missed, 0 rollback).
 
@@ -95,7 +96,7 @@ Measured live on the same DX12 command list (`bench_sr_fg_combined.exe`, 20 warm
    - **Automatic PC Setup (one-time):** Automatically locates your official AMD FSR `4.1.2.4555` DLL (or downloads the official AMD FidelityFX SDK v2.4.0 with 1 click), reuses `dxc.exe` if already present, and builds the shared 384-shader cache once into `%LOCALAPPDATA%\FSR412_RDNA3_Opt\` (zero per-game 70 MB duplication).
    - **Universal Game Auto-Discovery:** Detects installed FSR games across Steam, Epic, GOG, Xbox, EA, Ubisoft, Battle.net, and common folders (or accepts any manual folder). Supports **Modular** (`amd_fidelityfx_upscaler_dx12.dll`), **Monolithic single-DLL** (`amd_fidelityfx_dx12.dll` — upgrades FSR 3.1 Upscaler to FSR 4.1.2 while preserving FG/SwapChain/Denoiser), and **FFX Loader** layouts with automatic UAC elevation for `Program Files`.
    - Restore original files cleanly anytime using `uninstall_game.bat`.
-3. *(Optional)* Install [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder to control Multi-Frame Generation, `FSR4+ / FSR4-`, and pre-HUD `RCAS` sharpness from a single `[Home]` menu.
+3. *(Optional)* Install [NoExcuse-FG v1.5.7.7+](https://github.com/versodv/noexcuse-fg/releases/latest) in the same folder for decoupled ABI v1 unified `[Home]` menu control of Multi-Frame Generation, `FSR4+ / FSR4-`, and pre-HUD `RCAS` sharpness (legacy exports remain compatible with `v1.5.7.2+` for `SR Mode` and `v1.5.7.5+` for legacy `RCAS`).
 4. Launch your game and press `Home` to switch `FSR4+` ↔ `FSR4-` and tune pre-HUD `RCAS` sharpness live.
 
 ---
