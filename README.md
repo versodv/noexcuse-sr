@@ -9,7 +9,7 @@ Hybrid FP16+INT8 (`FSR4+`) and Flat Half-Width 12-Pass U-Net (`FSR4-`) Super Res
 > [!IMPORTANT]
 > **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
 
-NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy (supporting both **Modular** `amd_fidelityfx_upscaler_dx12.dll` and **Monolithic** single-DLL `amd_fidelityfx_dx12.dll` games). Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers with per-layer **GPTQ Hessian error compensation**, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) into a shared PC cache (`%LOCALAPPDATA%\FSR412_RDNA3_Opt\`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching (`FSR4+`/`FSR4-` + pre-HUD `RCAS` sharpness) and automatic single-menu integration with [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg).
+NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX DX12 upscaler proxy (supporting both **Modular** `amd_fidelityfx_upscaler_dx12.dll` and **Monolithic** single-DLL `amd_fidelityfx_dx12.dll` games). Instead of patching AMD's legacy power-of-two `FSR4-i8` quantization, it reads the RDNA 4 native FP8 (`E4M3FN`) models (Model B + Model A 3×) directly from your own official AMD FSR 4.1.2.4555 `amd_fidelityfx_upscaler_dx12.dll`, recalibrates all 38 layers with per-layer **GPTQ Hessian error compensation**, and compiles 384 unified shaders (192 `FSR4+` + 192 `FSR4-`) into a shared PC cache (`%LOCALAPPDATA%\FSR412_RDNA3_Opt\`) on a 0-WMMA, 0-`AmdExt`, 0-`alloca` backend — with live in-game `[Home]` switching (`FSR4+`/`FSR4-` + pre-HUD `RCAS` sharpness) and automatic single-menu integration with [NoExcuse-FG v1.5.7.5+](https://github.com/versodv/noexcuse-fg). While `FSR4+` targets higher fidelity than stock AMD `FSR4-i8`, **`FSR4-` trades image fidelity (scoring below stock AMD `FSR4-i8` in PSNR) for maximum GPU time reduction**.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do not use NoExcuse-SR in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -39,7 +39,11 @@ NoExcuse-SR is a zero-proprietary-blob local transpiler and drop-in FidelityFX D
 
 ## Verified Live RX 7800 XT Benchmarks (v2.1.2 / v2.1.3)
 
-### 1. Image Fidelity vs Exact 9-Tap Bicubic RDNA 4 FP8 Ground Truth (7 Scenes, `512×288`)
+### 1. Image Fidelity vs Exact 9-Tap Bicubic RDNA 4 FP8 Ground Truth (7 Scenes, Test Resolution: `512×288`)
+
+> [!NOTE]
+> **Measurement Harness Changed in `v2.1.2`:** `v2.1.1` and earlier READMEs used `verify_gpu_all7.exe` / `verify_perf_up_gpu.exe` (Frame 2), whereas `v2.1.2+` uses `verify_gpu_stage2.exe` against exact 9-tap bicubic RDNA 4 FP8 ground truth at `512×288`. Consequently, the dB figures below **cannot be directly compared** to dB numbers reported in `v2.1.1` and earlier READMEs (the `vs v2.1.1` deltas shown in the table compare `v2.1.1` and `v2.1.2` evaluated on the same `v2.1.2` harness).
+
 Measured live on RX 7800 XT (`verify_gpu_stage2.exe`, 3 standard + 4 unseen OOD scenes — 500× Flash HDR, high-frequency Moire, Dark Fog, Sunset):
 
 | Mode | Stock AMD 4.1.2 (`FSR4-i8`) | `FSR4+` (v2.1.2 GPTQ) | Gain vs Stock | `FSR4-` (v2.1.2 HW-12P) |
