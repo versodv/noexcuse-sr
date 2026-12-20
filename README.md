@@ -89,6 +89,20 @@ Measured live on the same DX12 command list (`bench_sr_fg_combined.exe`, 20 warm
 
 ---
 
+## Tested Games
+
+No real-game verification logs are stored in this repository yet. Community reports are welcome.
+
+| Game | GPU | Layout (Modular / Monolithic / Loader) | Mode Tested | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
+
+## Real-Game FPS Benchmarks
+
+`TODO` — Sections 2 and 3 above report synthetic DX12 GPU timings (`verify_turbo_gpu.exe`, `bench_sr_fg_combined.exe`). Controlled real-game FPS captures have not yet been published in this repository.
+
+---
+
 ## Quick Install (From GitHub Releases)
 
 1. Download `noexcuse-sr-v2.1.3-release.zip` from [Releases](https://github.com/versodv/noexcuse-sr/releases/latest) and extract it.
