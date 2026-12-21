@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Universal 1-Click Game Installer for NoExcuse-SR v2.2.0 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2).
+    Universal 1-Click Game Installer for NoExcuse-SR v2.2.1 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2).
 
 .DESCRIPTION
     Automatically locates (or downloads from official AMD FidelityFX SDK v2.4.0) the official AMD FSR 4.1.2.4555
@@ -28,7 +28,7 @@ $ShaderPackVer = "v2.2.0"
 $CompatShaderPackVers = @("v2.2.0")
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v2.2.0 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v2.2.1 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Check if user opened install_game.bat directly inside an unextracted Windows ZIP preview
@@ -176,31 +176,37 @@ function Test-IsNoExcuseFgWrapper([string]$DllPath) {
 
 function Test-IsOurSrWrapper([string]$DllPath) {
     if (!$DllPath -or ![System.IO.File]::Exists($DllPath)) { return $false }
-    $len = ([System.IO.FileInfo]::new($DllPath)).Length
+    if (Test-IsNoExcuseFgWrapper $DllPath) { return $false }
     $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
     if ($fvi.ProductName -like "*NoExcuse-SR*" -or $fvi.FileDescription -like "*NoExcuse-SR*") {
         return $true
     }
-    # Catch pre-v2.1.1 NoExcuse-SR builds (small proxy ~270 KB or packed personal ~73 MB) via export name check
-    if ($len -lt 10MB -and !(Test-IsNoExcuseFgWrapper $DllPath)) {
+    # Scan head (up to 2 MiB) for ALL sizes (eliminates the 10-65 MiB blind spot on packed standalone builds!)
+    try {
+        $fs = [System.IO.File]::OpenRead($DllPath)
         try {
-            $bytes = [System.IO.File]::ReadAllBytes($DllPath)
-            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-            if ($ascii.Contains("NoExcuseSR_HasTurbo") -or $ascii.Contains("fsr412_rdna3_opt.bin")) { return $true }
-        } catch {}
-    } elseif ($len -gt 65MB) {
-        try {
-            # Personal single-DLL packed build (~73 MB): check PE export directory near start/end
-            $fs = [System.IO.File]::OpenRead($DllPath)
-            try {
-                $headLen = [Math]::Min(524288, [int]$fs.Length)
+            $headLen = [int][Math]::Min(2097152L, $fs.Length)
+            if ($headLen -gt 0) {
                 $buf = New-Object byte[] $headLen
-                [void]$fs.Read($buf, 0, $headLen)
-                $ascii = [System.Text.Encoding]::ASCII.GetString($buf)
-                if ($ascii.Contains("NoExcuseSR_HasTurbo") -or $ascii.Contains("fsr412_rdna3_opt.bin")) { return $true }
-            } finally { $fs.Dispose() }
-        } catch {}
-    }
+                $tot = 0
+                while ($tot -lt $headLen) {
+                    $r = $fs.Read($buf, $tot, $headLen - $tot)
+                    if ($r -le 0) { break }
+                    $tot += $r
+                }
+                $ascii = [System.Text.Encoding]::ASCII.GetString($buf, 0, $tot)
+                if ($ascii.Contains("NoExcuseSR_HasTurbo") -or
+                    $ascii.Contains("NoExcuseSR_GetMode") -or
+                    $ascii.Contains("OptiPluginInit") -or
+                    $ascii.Contains("fsr412_rdna3_opt.bin") -or
+                    $ascii.Contains("[FSR4-OPT]") -or
+                    $ascii.Contains("FSR412_RDNA3_Opt") -or
+                    $ascii.Contains("NoExcuse-SR")) {
+                    return $true
+                }
+            }
+        } finally { $fs.Dispose() }
+    } catch {}
     return $false
 }
 
@@ -210,7 +216,16 @@ function Test-OfficialFsr412Dll([string]$DllPath) {
     if ($len -lt 40MB -or $len -gt 68MB) { return $false }
     if (Test-IsOurSrWrapper $DllPath) { return $false }
     $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
-    return ($fvi.FileVersion -like "4.1.2.*")
+    if ($fvi.FileVersion -notlike "4.1.2.*") { return $false }
+    # Verify valid AMD Authenticode signature so an unsigned packed proxy can NEVER pass as official AMD 4.1.2
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $DllPath -ErrorAction Stop
+        if (!$sig -or $sig.Status -ne "Valid") { return $false }
+        if (!$sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch '(?i)Advanced Micro Devices') { return $false }
+    } catch {
+        return $false
+    }
+    return $true
 }
 
 function Download-SdkFileRobust([string]$Url, [string]$OutFile, [long]$MinBytes = 150MB) {
@@ -1046,9 +1061,21 @@ if (!$Uninstall) {
         if ($existingOrig) { Copy-FileSafe $existingOrig.FullName $coreCache }
     }
 
-    $hasCore   = Test-OfficialFsr412Dll $coreCache
-    $packFresh = (Test-Path $verCache) -and ($CompatShaderPackVers -contains (Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim())
-    $hasPack   = (Test-Path $binCache) -and ((Get-Item $binCache).Length -gt 1MB) -and ($packFresh -or !(Test-Path $verCache))
+    $hasCore = Test-OfficialFsr412Dll $coreCache
+    # Clean legacy fsr412_orig_*.dll debris safely (never touches fsr412_core.dll)
+    foreach ($legOrigFile in @(Get-ChildItem $LocalCache -Filter "fsr412_orig_*.dll" -ErrorAction SilentlyContinue)) {
+        if ($hasCore -or !(Test-OfficialFsr412Dll $legOrigFile.FullName)) {
+            try {
+                Remove-FileSafe $legOrigFile.FullName
+                Write-Host "  [CLEANED] Removed legacy cache debris: $($legOrigFile.Name)" -ForegroundColor Gray
+            } catch {}
+        }
+    }
+
+    $verText = if (Test-Path $verCache) { (Get-Content $verCache -Raw -ErrorAction SilentlyContinue) } else { "" }
+    if ($null -eq $verText) { $verText = "" }
+    $packFresh = (Test-Path $verCache) -and ($CompatShaderPackVers -contains $verText.Trim())
+    $hasPack   = (Test-Path $binCache) -and ((Get-Item $binCache).Length -gt 1MB) -and $packFresh
 
     Write-Host "[1/2] Checking global FSR 4.1.2 core & 528-shader cache..." -ForegroundColor Cyan
 
@@ -1092,6 +1119,12 @@ if (!$Uninstall) {
         if (!$hasCore) {
             Copy-FileSafe $OfficialDll $coreCache
             Write-Host "  Cached global FSR 4.1.2 core: $coreCache" -ForegroundColor Green
+            foreach ($legOrigFile in @(Get-ChildItem $LocalCache -Filter "fsr412_orig_*.dll" -ErrorAction SilentlyContinue)) {
+                try {
+                    Remove-FileSafe $legOrigFile.FullName
+                    Write-Host "  [CLEANED] Removed legacy cache debris: $($legOrigFile.Name)" -ForegroundColor Gray
+                } catch {}
+            }
         }
         if (!$hasPack) {
             if (!$TranspilerExe -or !$ShadersDir) {
@@ -1226,18 +1259,20 @@ if ($Uninstall) {
         $bak  = "$cur.bak"
         $orig = Join-Path $TargetDir ($name -replace '\.dll$', '_orig.dll')
         if ([System.IO.File]::Exists($cur) -and (Test-IsOurSrWrapper $cur)) {
-            if ([System.IO.File]::Exists($old)) {
+            if ([System.IO.File]::Exists($old) -and !(Test-IsOurSrWrapper $old)) {
                 Move-FileSafe $old $cur
                 Remove-FileSafe $orig; Remove-FileSafe $bak
                 Write-Host "  [RESTORED] $name <- $name.old" -ForegroundColor Green
-            } elseif ([System.IO.File]::Exists($bak)) {
+            } elseif ([System.IO.File]::Exists($bak) -and !(Test-IsOurSrWrapper $bak)) {
                 Move-FileSafe $bak $cur
-                Remove-FileSafe $orig
+                Remove-FileSafe $orig; Remove-FileSafe $old
                 Write-Host "  [RESTORED] $name <- $name.bak" -ForegroundColor Green
-            } elseif ([System.IO.File]::Exists($orig)) {
+            } elseif ([System.IO.File]::Exists($orig) -and !(Test-IsOurSrWrapper $orig)) {
                 Move-FileSafe $orig $cur
+                Remove-FileSafe $old; Remove-FileSafe $bak
                 Write-Host "  [RESTORED] $name <- $([IO.Path]::GetFileName($orig))" -ForegroundColor Green
             } else {
+                if ([System.IO.File]::Exists($old) -and (Test-IsOurSrWrapper $old)) { Remove-FileSafe $old }
                 Remove-FileSafe $cur
                 Write-Host "  [REMOVED] $name (NoExcuse-SR proxy)" -ForegroundColor Green
             }
@@ -1276,6 +1311,10 @@ if ([System.IO.File]::Exists($upDll)) {
             Move-FileSafe $upDll $bak
             Write-Host "  Backed up: amd_fidelityfx_upscaler_dx12.dll -> .dll.old" -ForegroundColor Gray
         }
+    }
+    if ([System.IO.File]::Exists("$upDll.old") -and (Test-IsOurSrWrapper "$upDll.old")) {
+        Remove-FileSafe "$upDll.old"
+        Write-Host "  [CLEANED] Removed corrupted NoExcuse-SR wrapper backup (.dll.old) to prevent double-wrapping!" -ForegroundColor Yellow
     }
     # Clean legacy *_orig.dll duplicate if we already have global fsr412_core.dll and .dll.old backup
     $legOrig = Join-Path $TargetDir "amd_fidelityfx_upscaler_dx12_orig.dll"
@@ -1332,5 +1371,5 @@ Write-Host "  Proxy Installed : $installedTarget" -ForegroundColor Green
 Write-Host "  Global Core     : $(Join-Path $LocalCache 'fsr412_core.dll')" -ForegroundColor Green
 Write-Host "  Global Shaders  : $(Join-Path $LocalCache 'fsr412_rdna3_opt.bin') ($ShaderPackVer)" -ForegroundColor Green
 Write-Host "  In-Game Menu    : HOME key (live FSR4+ <-> FSR4-; auto-merges into NoExcuse-FG menu when installed)" -ForegroundColor Cyan
-Write-Host "  Runtime Log     : $(Join-Path $LocalCache 'fsr412_rdna3_opt.log')" -ForegroundColor Gray
+Write-Host "  Runtime Log     : $(Join-Path $TargetDir 'fsr412_rdna3_opt.log') (fallback: $(Join-Path $LocalCache 'fsr412_rdna3_opt.log'))" -ForegroundColor Gray
 Write-Host "  To Uninstall    : uninstall_game.bat `"$TargetDir`"" -ForegroundColor Gray

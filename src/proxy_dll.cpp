@@ -21,6 +21,7 @@
 
 #include "cache_format.h"
 #include "sr_overlay.h"
+#include "optiscaler_plugin.h"
 #include "ffx_api.h"
 #include "ffx_api_types.h"
 #include "ffx_api_dx12.h"
@@ -276,16 +277,52 @@ static bool getEmbeddedResource(WORD resId, const uint8_t*& outPtr, size_t& outS
     return true;
 }
 
+static std::string wideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
 static void logMsg(const char* fmt, ...) {
     static std::mutex logMtx;
     std::lock_guard<std::mutex> lk(logMtx);
     static FILE* fp = nullptr;
-    if (!fp) {
-        std::wstring logPath = getLocalCacheDir() + L"fsr412_rdna3_opt.log";
-        fp = _wfopen(logPath.c_str(), L"w");
+    static bool triedOpen = false;
+    if (!fp && !triedOpen) {
+        triedOpen = true;
+        std::wstring selfDir = getSelfDir();
+        std::wstring usedPath;
+        bool isFallback = false;
+        if (!selfDir.empty()) {
+            std::wstring primaryPath = selfDir + L"fsr412_rdna3_opt.log";
+            fp = _wfopen(primaryPath.c_str(), L"w");
+            if (fp) usedPath = primaryPath;
+        }
         if (!fp) {
-            logPath = getSelfDir() + L"fsr412_rdna3_opt.log";
-            fp = _wfopen(logPath.c_str(), L"w");
+            std::wstring fallbackPath = getLocalCacheDir() + L"fsr412_rdna3_opt.log";
+            fp = _wfopen(fallbackPath.c_str(), L"w");
+            if (fp) { usedPath = fallbackPath; isFallback = true; }
+        }
+        if (fp) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            DWORD pid = GetCurrentProcessId();
+            wchar_t exeBuf[MAX_PATH] = {};
+            DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+            std::wstring exePath = (exeLen > 0 && exeLen < MAX_PATH) ? std::wstring(exeBuf, exeLen) : L"<unknown>";
+            std::string exeUtf8 = wideToUtf8(exePath);
+            std::string logUtf8 = wideToUtf8(usedPath);
+            fprintf(fp,
+                "[FSR4-OPT] Session start: %04u-%02u-%02u %02u:%02u:%02u.%03u | PID=%lu | EXE=%s | Log=%s%s\n",
+                static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth), static_cast<unsigned>(st.wDay),
+                static_cast<unsigned>(st.wHour), static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+                static_cast<unsigned>(st.wMilliseconds),
+                static_cast<unsigned long>(pid), exeUtf8.c_str(), logUtf8.c_str(),
+                isFallback ? " (fallback)" : "");
+            fflush(fp);
         }
     }
     if (!fp) return;
@@ -294,6 +331,205 @@ static void logMsg(const char* fmt, ...) {
     vfprintf(fp, fmt, ap);
     va_end(ap);
     fflush(fp);
+}
+
+static bool bufContainsAscii(const uint8_t* data, size_t len, const char* needle) {
+    if (!data || !needle) return false;
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || len < nlen) return false;
+    const uint8_t first = static_cast<uint8_t>(needle[0]);
+    const size_t limit = len - nlen;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (data[i] == first && memcmp(data + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool hasWrapperMarker(const uint8_t* data, size_t len) {
+    static const char* kMarkers[] = {
+        "[FSR4-OPT]",
+        "fsr412_rdna3_opt.bin",
+        "FSR412_RDNA3_Opt",
+        "NoExcuse-SR",
+        "NoExcuseSR_",
+        "OptiPluginInit"
+    };
+    for (const char* m : kMarkers) {
+        if (bufContainsAscii(data, len, m)) return true;
+    }
+    return false;
+}
+
+// Inspect a candidate DLL on disk BEFORE LoadLibraryW (never executes DllMain of wrappers or non-PE debris!)
+static bool inspectCoreDllCandidate(const std::wstring& path, bool requireFfxCore, const char*& rejectReason) {
+    rejectReason = nullptr;
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        rejectReason = "cannot open file";
+        return false;
+    }
+    struct HandleGuard { HANDLE h; ~HandleGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } hg{ hf };
+
+    LARGE_INTEGER liSize{};
+    if (!GetFileSizeEx(hf, &liSize) || liSize.QuadPart < static_cast<LONGLONG>(sizeof(IMAGE_DOS_HEADER) + sizeof(IMAGE_NT_HEADERS64))) {
+        rejectReason = "file too small for PE64";
+        return false;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(liSize.QuadPart);
+
+    auto readAt = [&](uint64_t off, void* dst, size_t sz) -> bool {
+        if (off >= fileSize || sz > fileSize - off) return false;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(off);
+        if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t rem = sz;
+        while (rem > 0) {
+            DWORD chunk = static_cast<DWORD>(rem > (4u * 1024u * 1024u) ? (4u * 1024u * 1024u) : rem);
+            DWORD rd = 0;
+            if (!ReadFile(hf, p, chunk, &rd, nullptr) || rd == 0) return false;
+            p += rd;
+            rem -= rd;
+        }
+        return true;
+    };
+
+    IMAGE_DOS_HEADER dos{};
+    if (!readAt(0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0) {
+        rejectReason = "invalid DOS/MZ signature";
+        return false;
+    }
+    const uint64_t ntOff = static_cast<uint64_t>(dos.e_lfanew);
+    IMAGE_NT_HEADERS64 nt{};
+    if (!readAt(ntOff, &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        (nt.FileHeader.Characteristics & IMAGE_FILE_DLL) == 0 ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        rejectReason = "not a valid 64-bit PE DLL";
+        return false;
+    }
+
+    const uint16_t numSec = nt.FileHeader.NumberOfSections;
+    if (numSec == 0 || numSec > 96) {
+        rejectReason = "invalid PE section count";
+        return false;
+    }
+    const uint64_t secOff = ntOff + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> secs(numSec);
+    if (!readAt(secOff, secs.data(), static_cast<size_t>(numSec) * sizeof(IMAGE_SECTION_HEADER))) {
+        rejectReason = "truncated PE section table";
+        return false;
+    }
+
+    auto rvaToFileOff = [&](uint32_t rva, uint64_t& outOff) -> bool {
+        for (const auto& s : secs) {
+            uint32_t va = s.VirtualAddress;
+            uint32_t span = (s.Misc.VirtualSize > s.SizeOfRawData) ? s.Misc.VirtualSize : s.SizeOfRawData;
+            if (rva >= va && rva < va + span) {
+                uint32_t delta = rva - va;
+                if (delta >= s.SizeOfRawData) return false;
+                outOff = static_cast<uint64_t>(s.PointerToRawData) + delta;
+                return outOff < fileSize;
+            }
+        }
+        return false;
+    };
+
+    // 1. Reject packed resource wrappers (official AMD FSR DLL keeps shaders in .rdata; .rsrc is ~1 KB)
+    if (requireFfxCore) {
+        for (const auto& s : secs) {
+            if (memcmp(s.Name, ".rsrc", 5) == 0 && s.SizeOfRawData > 10u * 1024u * 1024u) {
+                rejectReason = "oversized .rsrc section (packed NoExcuse-SR wrapper)";
+                return false;
+            }
+        }
+    }
+
+    // 2. Inspect PE Export Directory for wrapper exports & required FFX API exports
+    const auto& expDirEntry = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    bool hasFfxCreate = false;
+    bool hasFfxDispatch = false;
+    if (expDirEntry.VirtualAddress != 0 && expDirEntry.Size >= sizeof(IMAGE_EXPORT_DIRECTORY)) {
+        uint64_t expOff = 0;
+        IMAGE_EXPORT_DIRECTORY expDir{};
+        if (rvaToFileOff(expDirEntry.VirtualAddress, expOff) && readAt(expOff, &expDir, sizeof(expDir))) {
+            const uint32_t nNames = (expDir.NumberOfNames < 4096u) ? expDir.NumberOfNames : 4096u;
+            uint64_t namesOff = 0;
+            if (nNames > 0 && rvaToFileOff(expDir.AddressOfNames, namesOff)) {
+                std::vector<uint32_t> nameRvas(nNames);
+                if (readAt(namesOff, nameRvas.data(), static_cast<size_t>(nNames) * sizeof(uint32_t))) {
+                    char nameBuf[128];
+                    for (uint32_t i = 0; i < nNames; ++i) {
+                        uint64_t nOff = 0;
+                        if (!rvaToFileOff(nameRvas[i], nOff)) continue;
+                        size_t toRead = static_cast<size_t>((fileSize - nOff < sizeof(nameBuf) - 1) ? (fileSize - nOff) : (sizeof(nameBuf) - 1));
+                        if (toRead == 0 || !readAt(nOff, nameBuf, toRead)) continue;
+                        nameBuf[toRead] = '\0';
+                        if (strncmp(nameBuf, "NoExcuseSR_", 11) == 0 ||
+                            strncmp(nameBuf, "NoExcuseFG_", 11) == 0 ||
+                            strcmp(nameBuf, "OptiPluginInit") == 0) {
+                            rejectReason = "contains NoExcuse wrapper export";
+                            return false;
+                        }
+                        if (strcmp(nameBuf, "ffxCreateContext") == 0) hasFfxCreate = true;
+                        else if (strcmp(nameBuf, "ffxDispatch") == 0) hasFfxDispatch = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!hasFfxCreate || !hasFfxDispatch) {
+        rejectReason = "missing FFX API exports (ffxCreateContext/ffxDispatch)";
+        return false;
+    }
+
+    // 3. Scan head (up to 1 MiB) and .rdata (up to 1 MiB) for embedded NoExcuse-SR wrapper strings
+    const size_t headLen = static_cast<size_t>((fileSize < 1024ULL * 1024ULL) ? fileSize : (1024ULL * 1024ULL));
+    std::vector<uint8_t> scanBuf(headLen);
+    if (readAt(0, scanBuf.data(), headLen) && hasWrapperMarker(scanBuf.data(), scanBuf.size())) {
+        rejectReason = "contains NoExcuse-SR wrapper marker in PE image";
+        return false;
+    }
+    for (const auto& s : secs) {
+        if (memcmp(s.Name, ".rdata", 6) == 0 && s.SizeOfRawData > 0 && s.PointerToRawData >= headLen) {
+            size_t rLen = static_cast<size_t>((s.SizeOfRawData < 1024u * 1024u) ? s.SizeOfRawData : (1024u * 1024u));
+            if (static_cast<uint64_t>(s.PointerToRawData) + rLen <= fileSize) {
+                scanBuf.resize(rLen);
+                if (readAt(s.PointerToRawData, scanBuf.data(), rLen) && hasWrapperMarker(scanBuf.data(), scanBuf.size())) {
+                    rejectReason = "contains NoExcuse-SR wrapper marker in .rdata";
+                    return false;
+                }
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+static HMODULE tryLoadValidatedCoreDll(const std::wstring& path, bool requireFfxCore, const char* contextTag) {
+    const char* rejectReason = nullptr;
+    if (!inspectCoreDllCandidate(path, requireFfxCore, rejectReason)) {
+        std::string pUtf8 = wideToUtf8(path);
+        logMsg("[FSR4-OPT] WARNING: Skipping %s '%s' (%s) to prevent double-wrapping.\n",
+            contextTag, pUtf8.c_str(), rejectReason ? rejectReason : "invalid");
+        return nullptr;
+    }
+    HMODULE hm = LoadLibraryW(path.c_str());
+    if (!hm) return nullptr;
+    if (hm == g_hSelf ||
+        GetProcAddress(hm, "NoExcuseSR_HasTurbo") != nullptr ||
+        GetProcAddress(hm, "NoExcuseSR_GetMode") != nullptr ||
+        GetProcAddress(hm, "OptiPluginInit") != nullptr) {
+        std::string pUtf8 = wideToUtf8(path);
+        logMsg("[FSR4-OPT] WARNING: Loaded %s '%s' unexpectedly exports NoExcuse wrapper symbols; unloading.\n",
+            contextTag, pUtf8.c_str());
+        if (hm != g_hSelf) FreeLibrary(hm);
+        return nullptr;
+    }
+    return hm;
 }
 
 static bool parseCacheMemory(const uint8_t* data, size_t len, const char* sourceLabel) {
@@ -432,7 +668,7 @@ static HMODULE loadGlobalFsr412Core(std::wstring& outPath) {
     std::wstring cacheDir = getLocalCacheDir();
     std::wstring corePath = cacheDir + L"fsr412_core.dll";
     if (getFileSize64(corePath) >= 40ULL * 1024ULL * 1024ULL) {
-        HMODULE hm = LoadLibraryW(corePath.c_str());
+        HMODULE hm = tryLoadValidatedCoreDll(corePath, true, "global core");
         if (hm) { outPath = corePath; return hm; }
     }
     WIN32_FIND_DATAW fd{};
@@ -444,7 +680,7 @@ static HMODULE loadGlobalFsr412Core(std::wstring& outPath) {
                 uint64_t fsz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
                 if (fsz >= 40ULL * 1024ULL * 1024ULL) {
                     std::wstring cand = cacheDir + fd.cFileName;
-                    HMODULE hm = LoadLibraryW(cand.c_str());
+                    HMODULE hm = tryLoadValidatedCoreDll(cand, true, "legacy global core");
                     if (hm) { FindClose(hFind); outPath = cand; return hm; }
                 }
             }
@@ -469,7 +705,7 @@ static bool ensureInit() {
         for (const wchar_t* hc : hostCands) {
             std::wstring hp = dir + hc;
             if (getFileSize64(hp) > 0) {
-                HMODULE hm = LoadLibraryW(hp.c_str());
+                HMODULE hm = tryLoadValidatedCoreDll(hp, false, "monolithic host");
                 if (hm && hm != g_hSelf) {
                     g_hHostOrig          = hm;
                     g_hostConfigure      = reinterpret_cast<PFN_ffxConfigure>(GetProcAddress(hm, "ffxConfigure"));
@@ -477,7 +713,8 @@ static bool ensureInit() {
                     g_hostDestroyContext = reinterpret_cast<PFN_ffxDestroyContext>(GetProcAddress(hm, "ffxDestroyContext"));
                     g_hostDispatch       = reinterpret_cast<PFN_ffxDispatch>(GetProcAddress(hm, "ffxDispatch"));
                     g_hostQuery          = reinterpret_cast<PFN_ffxQuery>(GetProcAddress(hm, "ffxQuery"));
-                    logMsg("[FSR4-OPT] Monolithic host DLL loaded: %ls -> %p (non-Upscaler effects preserved)\n", hc, hm);
+                    logMsg("[FSR4-OPT] Monolithic host DLL loaded: %s -> %p (non-Upscaler effects preserved)\n",
+                        wideToUtf8(hc).c_str(), hm);
                     break;
                 }
             }
@@ -488,17 +725,17 @@ static bool ensureInit() {
     }
 
     // Locate Official AMD FSR 4.1.2.4555 Core DLL (~55 MB):
-    //   1) Local *_orig.dll / .dll.old ONLY if >= 40 MB (official 4.1.2.4555; auto-upgrades older 4.1.1 / 4.0.x / 3.1.x!)
+    //   1) Local *_orig.dll / .dll.old ONLY if >= 40 MB AND validated non-wrapper (prevents double-wrapping!)
     //   2) Global shared %LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_core.dll (zero per-game duplication!)
     //   3) Embedded RCDATA(102) for personal standalone single-DLL builds
-    //   4) Any local *_orig.dll / .dll.old fallback (>= 15 MB) so older DLLs never fail to boot
+    //   4) Any validated local *_orig.dll / .dll.old fallback (>= 15 MB) so older DLLs never fail to boot
     std::wstring coreSource;
     if (!g_monolithicMode) {
         const wchar_t* localCands[2] = { L"amd_fidelityfx_upscaler_dx12_orig.dll", L"amd_fidelityfx_upscaler_dx12.dll.old" };
         for (const wchar_t* lc : localCands) {
             std::wstring lp = dir + lc;
             if (getFileSize64(lp) >= 40ULL * 1024ULL * 1024ULL) {
-                g_hOrig = LoadLibraryW(lp.c_str());
+                g_hOrig = tryLoadValidatedCoreDll(lp, true, "local backup core");
                 if (g_hOrig) { g_standaloneMode = false; coreSource = lp; break; }
             }
         }
@@ -516,7 +753,7 @@ static bool ensureInit() {
         for (const wchar_t* lc : localCands) {
             std::wstring lp = dir + lc;
             if (getFileSize64(lp) >= 15ULL * 1024ULL * 1024ULL) {
-                g_hOrig = LoadLibraryW(lp.c_str());
+                g_hOrig = tryLoadValidatedCoreDll(lp, false, "local fallback core");
                 if (g_hOrig) { g_standaloneMode = false; coreSource = lp; break; }
             }
         }
@@ -569,7 +806,8 @@ static bool ensureInit() {
             if (hasDot) {
                 for (wchar_t* p = sval; *p; ++p) if (*p == L',') *p = L'.';
                 double fv = wcstod(sval, nullptr);
-                if (fv <= 0.0) parsed = 0;
+                if (fv < 0.0) parsed = -1;
+                else if (fv == 0.0) parsed = 0;
                 else if (fv <= 1.0) parsed = (int)std::clamp((int)lround(fv * 100.0), 1, 100);
                 else parsed = (int)std::clamp((int)lround(fv), 1, 100);
             } else {
@@ -588,82 +826,79 @@ static bool ensureInit() {
         else if (sh == 0) snprintf(shBuf, sizeof(shBuf), "Off");
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
         int actMode = g_srMode.load(std::memory_order_relaxed);
-        const char* actName = (actMode == 2) ? "FSR4- Lite (QTR-12P)" : (actMode == 1 ? "FSR4- (HW-12P)" : "FSR4+ (Exact Hybrid)");
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.0 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
+        const char* actName = (actMode == 2 && g_hasLite) ? "FSR4- Lite (QTR-12P)" : (actMode >= 1 ? "FSR4- (HW-12P)" : "FSR4+ (Exact Hybrid)");
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.1 initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
-            coreSource.c_str(), actName, shBuf);
+            wideToUtf8(coreSource).c_str(), actName, shBuf);
     }
     return true;
 }
 
-static void saveSrSharpnessIni(int pct) {
-    struct SaveArg { std::wstring path; int pct; };
-    std::wstring p;
-    {
-        std::lock_guard<std::mutex> lk(g_iniMtx);
-        p = g_srIniPath;
+// Serialized, coalescing background INI writer: reads CURRENT atomic g_srMode & g_srSharpness
+// inside g_iniMtx so rapid toggles can NEVER reorder writes or persist stale state!
+static std::atomic<bool> g_iniSavePending{false};
+static std::atomic<bool> g_iniWorkerActive{false};
+static std::atomic<bool> g_iniDirtyMode{false};
+static std::atomic<bool> g_iniDirtySharp{false};
+
+static void flushSrIniSnapshotLocked() {
+    std::lock_guard<std::mutex> lk(g_iniMtx);
+    if (g_srIniPath.empty()) return;
+    if (g_iniDirtyMode.exchange(false, std::memory_order_acq_rel)) {
+        const int m = g_hasTurboOdd ? g_srMode.load(std::memory_order_acquire) : 0;
+        const wchar_t* s = (m == 2 && g_hasLite) ? L"FSR4- Lite" : (m >= 1 ? L"FSR4-" : L"FSR4+");
+        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", s, g_srIniPath.c_str());
     }
-    if (p.empty()) return;
-    auto writeFn = [](const std::wstring& path, int v) {
+    if (g_iniDirtySharp.exchange(false, std::memory_order_acq_rel)) {
+        const int v = g_srSharpness.load(std::memory_order_acquire);
         wchar_t buf[24];
-        if (v < 0) wcscpy(buf, L"Auto");
-        else if (v == 0) wcscpy(buf, L"Off");
-        else swprintf(buf, 24, L"%d", v);
-        std::lock_guard<std::mutex> lk(g_iniMtx);
-        WritePrivateProfileStringW(L"NoExcuseSR", L"Sharpness", buf, path.c_str());
-    };
-    auto* arg = new SaveArg{ std::move(p), pct };
-    HANDLE ht = CreateThread(nullptr, 0, [](LPVOID lp) -> DWORD {
-        auto* a = static_cast<SaveArg*>(lp);
-        wchar_t buf[24];
-        if (a->pct < 0) wcscpy(buf, L"Auto");
-        else if (a->pct == 0) wcscpy(buf, L"Off");
-        else swprintf(buf, 24, L"%d", a->pct);
-        {
-            std::lock_guard<std::mutex> lk(g_iniMtx);
-            WritePrivateProfileStringW(L"NoExcuseSR", L"Sharpness", buf, a->path.c_str());
+        if (v < 0) {
+            wcscpy(buf, L"Auto");
+        } else {
+            const int c = std::clamp(v, 0, 100);
+            swprintf(buf, 24, L"%d.%02d", c / 100, c % 100);
         }
-        delete a;
-        return 0;
-    }, arg, 0, nullptr);
-    if (ht) CloseHandle(ht);
-    else {
-        writeFn(arg->path, arg->pct);
-        delete arg;
+        WritePrivateProfileStringW(L"NoExcuseSR", L"Sharpness", buf, g_srIniPath.c_str());
     }
 }
 
-static void saveSrModeIni(int mode) {
-    // Non-blocking background write so toggling FSR4+ / FSR4- NEVER causes a disk I/O hitch on the render thread!
-    struct SaveArg { std::wstring path; int mode; };
-    std::wstring p;
-    {
-        std::lock_guard<std::mutex> lk(g_iniMtx);
-        p = g_srIniPath;
+static DWORD WINAPI srIniSaveWorker(LPVOID) {
+    for (;;) {
+        g_iniSavePending.store(false, std::memory_order_seq_cst);
+        flushSrIniSnapshotLocked();
+        if (!g_iniSavePending.load(std::memory_order_seq_cst)) {
+            g_iniWorkerActive.store(false, std::memory_order_seq_cst);
+            // Post-release double-check eliminates any lost-wakeup race with scheduleSrIniSave()
+            if (g_iniSavePending.load(std::memory_order_seq_cst) &&
+                !g_iniWorkerActive.exchange(true, std::memory_order_seq_cst)) {
+                continue;
+            }
+            break;
+        }
     }
-    if (p.empty()) return;
-    auto* arg = new SaveArg{ std::move(p), mode };
-    auto modeToStr = [](int m) -> const wchar_t* {
-        if (m == 2) return L"FSR4- Lite";
-        if (m == 1) return L"FSR4-";
-        return L"FSR4+";
-    };
-    (void)modeToStr;
-    HANDLE ht = CreateThread(nullptr, 0, [](LPVOID lp) -> DWORD {
-        auto* a = static_cast<SaveArg*>(lp);
-        std::lock_guard<std::mutex> lk(g_iniMtx);
-        const wchar_t* s = (a->mode == 2) ? L"FSR4- Lite" : (a->mode == 1 ? L"FSR4-" : L"FSR4+");
-        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", s, a->path.c_str());
-        delete a;
-        return 0;
-    }, arg, 0, nullptr);
-    if (ht) CloseHandle(ht);
-    else {
-        std::lock_guard<std::mutex> lk(g_iniMtx);
-        const wchar_t* s = (arg->mode == 2) ? L"FSR4- Lite" : (arg->mode == 1 ? L"FSR4-" : L"FSR4+");
-        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", s, arg->path.c_str());
-        delete arg;
+    return 0;
+}
+
+static void scheduleSrIniSave(bool dirtyMode, bool dirtySharp) {
+    if (dirtyMode)  g_iniDirtyMode.store(true, std::memory_order_release);
+    if (dirtySharp) g_iniDirtySharp.store(true, std::memory_order_release);
+    g_iniSavePending.store(true, std::memory_order_seq_cst);
+    if (!g_iniWorkerActive.exchange(true, std::memory_order_seq_cst)) {
+        HANDLE ht = CreateThread(nullptr, 0, &srIniSaveWorker, nullptr, 0, nullptr);
+        if (ht) {
+            CloseHandle(ht);
+        } else {
+            srIniSaveWorker(nullptr);
+        }
     }
+}
+
+static void saveSrSharpnessIni(int) {
+    scheduleSrIniSave(false, true);
+}
+
+static void saveSrModeIni(int) {
+    scheduleSrIniSave(true, false);
 }
 
 static inline PFN_CreateComputePSO getOrigCPO(void* devObj) {
@@ -1394,10 +1629,11 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
         createdTurbo.releaseOwned();
     }
     if (rc == 0 && patched > 0) {
-        const bool isMinus = g_hasTurboOdd && (g_srMode.load(std::memory_order_acquire) == 1);
+        const int mNow = g_hasTurboOdd ? g_srMode.load(std::memory_order_acquire) : 0;
+        const char* mLbl = (mNow == 2 && g_hasLite) ? "FSR4- Lite" : (mNow >= 1 ? "FSR4-" : "FSR4+");
         logMsg("[FSR4-OPT] ffxCreateContext succeeded: patched %d optimized shaders (backend=%s, model=%s, activeMode=%s, 0 missed).\n",
             patched, g_needsAmdExt ? "WMMA+DP4A" : "Unified-DP4A+FP16", t_useModelA ? "A-3x" : "B",
-            isMinus ? "FSR4-" : "FSR4+");
+            mLbl);
     }
     return rc;
 }
@@ -1441,10 +1677,12 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     float ddPreExp = 1.0f;
     ID3D12GraphicsCommandList* cl = nullptr;
     ID3D12Resource* outTex = nullptr;
+    const ffxApiHeader* ddPrev = nullptr;
     const ffxDispatchDescUpscale* ddPtr = nullptr;
-    for (const ffxApiHeader* h = desc; h != nullptr; h = h->pNext) {
+    for (const ffxApiHeader* prev = nullptr, *h = desc; h != nullptr; prev = h, h = h->pNext) {
         if (h->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE) {
             auto* dd = reinterpret_cast<const ffxDispatchDescUpscale*>(h);
+            ddPrev = prev;
             ddPtr = dd;
             rw = dd->renderSize.width;  rh = dd->renderSize.height;
             uw = dd->upscaleSize.width; uh = dd->upscaleSize.height;
@@ -1457,9 +1695,18 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
         }
     }
 
-    // Track what RCAS sharpening value the game itself sends, and apply user override non-destructively if configured
+    // Track what RCAS sharpening value the game itself sends, and apply user override non-destructively (including chained pNext!)
     ffxDispatchDescUpscale ddCopy{};
     const ffxDispatchDescHeader* effectiveDispatchDesc = desc;
+    ffxApiHeader* splicedPrev = nullptr;
+    ffxApiHeader* savedPrevNext = nullptr;
+    struct ChainRestoreGuard {
+        ffxApiHeader** prevPtr;
+        ffxApiHeader** savedPtr;
+        ~ChainRestoreGuard() {
+            if (*prevPtr) (*prevPtr)->pNext = *savedPtr;
+        }
+    } chainGuard{ &splicedPrev, &savedPrevNext };
     if (ddPtr) {
         int gamePct = ddPtr->enableSharpening
             ? std::clamp((int)lroundf(std::clamp(ddPtr->sharpness, 0.0f, 1.0f) * 100.0f), 1, 100)
@@ -1474,11 +1721,17 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
             logMsg("[FSR4-OPT] Game RCAS sharpening detected: %s (raw=%.3f) [NoExcuse override=%s]\n",
                 gamePct > 0 ? "ON" : "OFF", ddPtr->sharpness, ovrBuf);
         }
-        if (ovr >= 0 && desc && desc->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE) {
+        if (ovr >= 0) {
             ddCopy = *ddPtr;
             ddCopy.enableSharpening = (ovr > 0);
             ddCopy.sharpness = (ovr > 0) ? (ovr * 0.01f) : 0.0f;
-            effectiveDispatchDesc = &ddCopy.header;
+            if (!ddPrev) {
+                effectiveDispatchDesc = &ddCopy.header;
+            } else {
+                splicedPrev = const_cast<ffxApiHeader*>(ddPrev);
+                savedPrevNext = splicedPrev->pNext;
+                splicedPrev->pNext = &ddCopy.header;
+            }
         }
     }
 
@@ -1537,6 +1790,10 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     t_halfDispatchX = false;
     t_halfDispatchY = false;
     ffxReturnCode_t rc = g_origDispatch(context, effectiveDispatchDesc);
+    if (splicedPrev) {
+        splicedPrev->pNext = savedPrevNext;
+        splicedPrev = nullptr;
+    }
     t_activeSrMode = 0;
     t_skipNextDispatch = false;
     t_halfDispatchX = false;
@@ -1613,7 +1870,7 @@ int NoExcuseSR_SetMode(int mode) {
         saveSrModeIni(eff);
         const char* lbl = (eff == 2) ? "FSR4- Lite (Quarter 2x2 Full 12P U-Net)"
                         : (eff == 1) ? "FSR4- (Half-Width Full 12P U-Net)"
-                                     : "FSR4+ (RDNA4 FP8)";
+                                     : "FSR4+ (Exact Hybrid)";
         logMsg("[FSR4-OPT] Live mode switched to %s.\n", lbl);
     }
     return eff;
@@ -1825,6 +2082,120 @@ int NoExcuseSR_MenuAction(int index, int action, int param) {
     }
 
     return 0;
+}
+
+// ============================================================================
+// OptiScaler Plugin SDK Integration (custom/<name>/ffx/amd_fidelityfx_upscaler_dx12.dll)
+// Exposes live FSR4+ / FSR4- / FSR4- Lite + Pre-HUD RCAS controls in OptiScaler's PLUGINS sidebar.
+// ============================================================================
+static const OptiPluginApi* g_optiApi = nullptr;
+static OptiPlugin*          g_optiPlugin = nullptr;
+static int32_t              g_optiLastManualRcas = 50;
+
+static void optiSrDrawTab(void*) {
+    const OptiPluginApi* api = g_optiApi;
+    OptiPlugin* plugin = g_optiPlugin;
+    if (!api || !plugin) return;
+
+    ensureInit();
+
+    if (OPTI_API_HAS(api, Section)) api->Section("NoExcuse-SR — Super Resolution Mode");
+
+    if (g_hasTurboOdd) {
+        const char* modeItems[3] = {
+            "FSR4+ (Default — Higher Fidelity)",
+            "FSR4- (Half-Width 12P + AlphaGuard D)",
+            "FSR4- Lite (Quarter 2x2 12P + AlphaGuard D)"
+        };
+        const int32_t itemCount = g_hasLite ? 3 : 2;
+        int32_t curMode = NoExcuseSR_GetMode();
+        if (curMode < 0 || curMode >= itemCount) curMode = 0;
+
+        if (OPTI_API_HAS(api, Combo) && api->Combo("SR Mode##ne_sr_mode", &curMode, modeItems, itemCount, nullptr)) {
+            int eff = NoExcuseSR_SetMode(curMode);
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "SrMode", eff);
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("Switch live without restarting:\n- FSR4+: Full-res Hybrid FP16+INT8\n- FSR4-: Balanced high speedup, flat frametime\n- FSR4- Lite: Max flat-frametime FPS gain");
+        }
+    } else if (OPTI_API_HAS(api, TextDisabled)) {
+        api->TextDisabled("Shader cache loaded in FSR4+ only mode (rebuild cache for FSR4- / Lite).");
+    }
+
+    if (OPTI_API_HAS(api, Section)) api->Section("Pre-HUD RCAS Sharpness");
+
+    const int curSh  = NoExcuseSR_GetSharpness();
+    const int gameSh = NoExcuseSR_GetGameSharpness();
+    if (curSh > 0) g_optiLastManualRcas = curSh;
+
+    const char* rcasModeItems[3] = { "Auto (Game Default)", "Off (Forced)", "Manual Override" };
+    int32_t rcasKind = (curSh < 0) ? 0 : ((curSh == 0) ? 1 : 2);
+    if (OPTI_API_HAS(api, Combo) && api->Combo("RCAS Mode##ne_sr_rcas_mode", &rcasKind, rcasModeItems, 3, nullptr)) {
+        int nextSh = (rcasKind == 0) ? -1 : ((rcasKind == 1) ? 0 : g_optiLastManualRcas);
+        int eff = NoExcuseSR_SetSharpness(nextSh);
+        if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "RcasSharpness", eff);
+    }
+
+    if (rcasKind == 2) {
+        int32_t sliderVal = (curSh > 0) ? curSh : g_optiLastManualRcas;
+        if (sliderVal < 10) sliderVal = 10;
+        if (sliderVal > 100) sliderVal = 100;
+        if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Sharpness##ne_sr_rcas_val", &sliderVal, 10, 100, "%d%%")) {
+            g_optiLastManualRcas = sliderVal;
+            int eff = NoExcuseSR_SetSharpness(sliderVal);
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "RcasSharpness", eff);
+        }
+    }
+
+    if (OPTI_API_HAS(api, TextDisabled)) {
+        char stBuf[128];
+        if (gameSh < 0)       snprintf(stBuf, sizeof(stBuf), "Game RCAS input: waiting for first dispatch...");
+        else if (gameSh == 0) snprintf(stBuf, sizeof(stBuf), "Game RCAS input: OFF");
+        else                  snprintf(stBuf, sizeof(stBuf), "Game RCAS input: %d%%", gameSh);
+        api->TextDisabled(stBuf);
+    }
+
+    if (OPTI_API_HAS(api, Spacing)) api->Spacing();
+    if (OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_sr_save")) {
+        if (OPTI_API_HAS(api, SaveSettings)) api->SaveSettings(plugin);
+    }
+    if (OPTI_API_HAS(api, SameLine)) api->SameLine();
+    if (OPTI_API_HAS(api, Button) && api->Button("Reset Defaults##ne_sr_reset")) {
+        NoExcuseSR_SetMode(0);
+        NoExcuseSR_SetSharpness(-1);
+        if (OPTI_API_HAS(api, ResetValue)) {
+            api->ResetValue(plugin, "SrMode");
+            api->ResetValue(plugin, "RcasSharpness");
+        }
+    }
+}
+
+bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
+    if (!api || !plugin || !OPTI_API_HAS(api, RegisterTab)) return false;
+    g_optiApi = api;
+    g_optiPlugin = plugin;
+    ensureInit();
+
+    // Suppress standalone Win32 [Home] overlay when OptiScaler hosts our tab
+    sr_ov::StandaloneOverlay::instance().setExternalMenuHost(true);
+
+    // Load persisted OptiScaler.ini [Plugin.<folder>] overrides if set
+    if (OPTI_API_HAS(api, GetInt)) {
+        int32_t savedMode = api->GetInt(plugin, "SrMode", -999);
+        if (savedMode >= 0 && savedMode <= 2) {
+            NoExcuseSR_SetMode(savedMode);
+        }
+        int32_t savedRcas = api->GetInt(plugin, "RcasSharpness", -999);
+        if (savedRcas >= -1 && savedRcas <= 100) {
+            NoExcuseSR_SetSharpness(savedRcas);
+        }
+    }
+
+    bool ok = api->RegisterTab(plugin, "NoExcuse-SR", "FSR4+ / FSR4- / FSR4- Lite & Pre-HUD RCAS", &optiSrDrawTab, nullptr);
+    if (ok && OPTI_API_HAS(api, Log)) {
+        api->Log(plugin, OptiLog_Info, "NoExcuse-SR v2.2.1 OptiScaler plugin tab registered.");
+    }
+    return ok;
 }
 
 } // extern "C"

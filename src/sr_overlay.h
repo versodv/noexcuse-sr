@@ -42,6 +42,145 @@ struct Rect {
     bool hit(int x, int y) const { return x1 > x0 && y1 > y0 && x >= x0 && x < x1 && y >= y0 && y < y1; }
 };
 
+enum OverlayTheme : int {
+    THEME_CLASSIC  = 0,
+    THEME_FLUENT   = 1,
+    THEME_TACTICAL = 2,
+    THEME_MINIMAL  = 3,
+    THEME_COMPACT  = 4,
+    THEME_VICE     = 5,
+    THEME_CRIMSON  = 6,
+    THEME_LIGHT    = 7
+};
+
+struct ThemePalette {
+    Color bgTop, bgBot, hdrTop, hdrBot, trackBg, pillBg, pillRim;
+    Color accPrimary, accSecondary, accTertiary;
+    Color txtMain, txtMuted, txtDim;
+    float bgAlpha = 0.95f;
+    float cardRad = 14.0f;
+};
+
+static inline int parseSyncedThemeName(const wchar_t* raw, int defVal = THEME_VICE) {
+    if (!raw || !raw[0]) return defVal;
+    while (*raw == L' ' || *raw == L'\t') ++raw;
+    wchar_t buf[32] = {};
+    size_t n = 0;
+    while (raw[n] && raw[n] != L' ' && raw[n] != L'\t' && raw[n] != L'\r' && raw[n] != L'\n' && raw[n] != L';' && n + 1 < 32) {
+        wchar_t c = raw[n];
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        buf[n++] = c;
+    }
+    buf[n] = L'\0';
+    if (n == 0) return defVal;
+    if (wcscmp(buf, L"0") == 0 || wcscmp(buf, L"classic") == 0 || wcscmp(buf, L"original") == 0 || wcscmp(buf, L"retro") == 0) return THEME_CLASSIC;
+    if (wcscmp(buf, L"1") == 0 || wcscmp(buf, L"fluent") == 0 || wcscmp(buf, L"glass") == 0 || wcscmp(buf, L"modern") == 0 || wcscmp(buf, L"obsidian") == 0) return THEME_FLUENT;
+    if (wcscmp(buf, L"2") == 0 || wcscmp(buf, L"tactical") == 0 || wcscmp(buf, L"esports") == 0 || wcscmp(buf, L"hud") == 0) return THEME_TACTICAL;
+    if (wcscmp(buf, L"3") == 0 || wcscmp(buf, L"minimal") == 0 || wcscmp(buf, L"oled") == 0 || wcscmp(buf, L"amoled") == 0 || wcscmp(buf, L"clean") == 0) return THEME_MINIMAL;
+    if (wcscmp(buf, L"4") == 0 || wcscmp(buf, L"compact") == 0 || wcscmp(buf, L"deck") == 0 || wcscmp(buf, L"pro") == 0 || wcscmp(buf, L"hero") == 0) return THEME_COMPACT;
+    if (wcscmp(buf, L"5") == 0 || wcscmp(buf, L"vice") == 0 || wcscmp(buf, L"gta6") == 0 || wcscmp(buf, L"gta") == 0 || wcscmp(buf, L"leonida") == 0 || wcscmp(buf, L"sunset") == 0 || wcscmp(buf, L"neon") == 0) return THEME_VICE;
+    if (wcscmp(buf, L"6") == 0 || wcscmp(buf, L"crimson") == 0 || wcscmp(buf, L"ruby") == 0 || wcscmp(buf, L"red") == 0) return THEME_CRIMSON;
+    if (wcscmp(buf, L"7") == 0 || wcscmp(buf, L"light") == 0 || wcscmp(buf, L"day") == 0 || wcscmp(buf, L"bright") == 0 || wcscmp(buf, L"paper") == 0) return THEME_LIGHT;
+    return defVal;
+}
+
+static inline int pollSyncedOverlayTheme(uint64_t now) {
+    static uint64_t s_lastPoll = 0;
+    static int s_cachedTheme = THEME_VICE;
+    if (s_lastPoll != 0 && (now - s_lastPoll) < 2000ULL) return s_cachedTheme;
+    s_lastPoll = now;
+    wchar_t base[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return s_cachedTheme;
+    wchar_t iniPath[MAX_PATH + 64] = {};
+    swprintf(iniPath, MAX_PATH + 64, L"%ls\\NoExcuseLauncher\\theme_sync.ini", base);
+    if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
+        s_cachedTheme = THEME_VICE;
+        return s_cachedTheme;
+    }
+    int syncEn = GetPrivateProfileIntW(L"ThemeSync", L"SyncEnabled", 1, iniPath);
+    if (syncEn == 0) {
+        s_cachedTheme = THEME_VICE;
+        return s_cachedTheme;
+    }
+    wchar_t tBuf[32] = {};
+    GetPrivateProfileStringW(L"ThemeSync", L"Theme", L"vice", tBuf, 32, iniPath);
+    s_cachedTheme = parseSyncedThemeName(tBuf, THEME_VICE);
+    return s_cachedTheme;
+}
+
+static inline ThemePalette getThemePalette(int themeId) {
+    ThemePalette p{};
+    switch (themeId) {
+        case THEME_CRIMSON:
+            p.bgTop = Color::rgb(22, 10, 14);   p.bgBot = Color::rgb(36, 12, 19);
+            p.hdrTop = Color::rgb(54, 16, 26);  p.hdrBot = Color::rgb(28, 10, 16);
+            p.trackBg = Color::rgb(16, 7, 10);
+            p.pillBg = Color::rgb(48, 19, 28);  p.pillRim = Color::rgb(152, 56, 76);
+            p.accPrimary = Color::rgb(255, 71, 105); p.accSecondary = Color::rgb(52, 232, 255); p.accTertiary = Color::rgb(255, 160, 82);
+            p.txtMain = Color::rgb(255, 245, 246); p.txtMuted = Color::rgb(214, 174, 182); p.txtDim = Color::rgb(168, 124, 134);
+            p.bgAlpha = 0.94f; p.cardRad = 13.0f;
+            break;
+        case THEME_LIGHT:
+            p.bgTop = Color::rgb(244, 247, 253); p.bgBot = Color::rgb(230, 236, 248);
+            p.hdrTop = Color::rgb(252, 253, 255); p.hdrBot = Color::rgb(236, 241, 251);
+            p.trackBg = Color::rgb(220, 227, 240);
+            p.pillBg = Color::rgb(242, 245, 252); p.pillRim = Color::rgb(178, 190, 214);
+            p.accPrimary = Color::rgb(219, 39, 119); p.accSecondary = Color::rgb(2, 132, 199); p.accTertiary = Color::rgb(217, 119, 6);
+            p.txtMain = Color::rgb(21, 25, 43); p.txtMuted = Color::rgb(75, 85, 117); p.txtDim = Color::rgb(108, 118, 148);
+            p.bgAlpha = 0.96f; p.cardRad = 14.0f;
+            break;
+        case THEME_TACTICAL:
+            p.bgTop = Color::rgb(12, 15, 20);   p.bgBot = Color::rgb(17, 21, 29);
+            p.hdrTop = Color::rgb(20, 26, 36);  p.hdrBot = Color::rgb(14, 18, 25);
+            p.trackBg = Color::rgb(10, 13, 18);
+            p.pillBg = Color::rgb(24, 30, 42);  p.pillRim = Color::rgb(52, 66, 86);
+            p.accPrimary = Color::rgb(56, 189, 248); p.accSecondary = Color::rgb(52, 211, 153); p.accTertiary = Color::rgb(251, 191, 36);
+            p.txtMain = Color::rgb(244, 248, 255); p.txtMuted = Color::rgb(162, 178, 200); p.txtDim = Color::rgb(126, 142, 164);
+            p.bgAlpha = 0.94f; p.cardRad = 10.0f;
+            break;
+        case THEME_MINIMAL:
+            p.bgTop = Color::rgb(7, 8, 11);     p.bgBot = Color::rgb(10, 11, 15);
+            p.hdrTop = Color::rgb(7, 8, 11);    p.hdrBot = Color::rgb(9, 10, 14);
+            p.trackBg = Color::rgb(12, 14, 19);
+            p.pillBg = Color::rgb(20, 23, 31);  p.pillRim = Color::rgb(44, 49, 62);
+            p.accPrimary = Color::rgb(244, 114, 182); p.accSecondary = Color::rgb(56, 189, 248); p.accTertiary = Color::rgb(251, 191, 36);
+            p.txtMain = Color::rgb(248, 249, 252); p.txtMuted = Color::rgb(160, 168, 182); p.txtDim = Color::rgb(124, 132, 148);
+            p.bgAlpha = 0.96f; p.cardRad = 12.0f;
+            break;
+        case THEME_COMPACT:
+            p.bgTop = Color::rgb(13, 16, 24);   p.bgBot = Color::rgb(19, 24, 36);
+            p.hdrTop = Color::rgb(22, 28, 42);  p.hdrBot = Color::rgb(15, 20, 30);
+            p.trackBg = Color::rgb(11, 14, 22);
+            p.pillBg = Color::rgb(25, 32, 47);  p.pillRim = Color::rgb(54, 68, 92);
+            p.accPrimary = Color::rgb(244, 114, 182); p.accSecondary = Color::rgb(56, 189, 248); p.accTertiary = Color::rgb(251, 191, 36);
+            p.txtMain = Color::rgb(245, 248, 255); p.txtMuted = Color::rgb(166, 182, 206); p.txtDim = Color::rgb(130, 146, 170);
+            p.bgAlpha = 0.94f; p.cardRad = 14.0f;
+            break;
+        case THEME_FLUENT:
+        case THEME_CLASSIC:
+            p.bgTop = Color::rgb(14, 18, 26);   p.bgBot = Color::rgb(20, 26, 38);
+            p.hdrTop = Color::rgb(24, 32, 46);  p.hdrBot = Color::rgb(16, 22, 33);
+            p.trackBg = Color::rgb(11, 15, 22);
+            p.pillBg = Color::rgb(26, 34, 50);  p.pillRim = Color::rgb(56, 72, 96);
+            p.accPrimary = Color::rgb(244, 114, 182); p.accSecondary = Color::rgb(56, 189, 248); p.accTertiary = Color::rgb(251, 191, 36);
+            p.txtMain = Color::rgb(244, 248, 255); p.txtMuted = Color::rgb(168, 184, 208); p.txtDim = Color::rgb(130, 146, 170);
+            p.bgAlpha = 0.93f; p.cardRad = 14.0f;
+            break;
+        case THEME_VICE:
+        default:
+            p.bgTop = Color::rgb(16, 10, 28);   p.bgBot = Color::rgb(26, 12, 38);
+            p.hdrTop = Color::rgb(44, 16, 54);  p.hdrBot = Color::rgb(22, 12, 36);
+            p.trackBg = Color::rgb(12, 8, 22);
+            p.pillBg = Color::rgb(36, 18, 54);  p.pillRim = Color::rgb(142, 68, 152);
+            p.accPrimary = Color::rgb(255, 76, 172); p.accSecondary = Color::rgb(52, 232, 255); p.accTertiary = Color::rgb(255, 184, 84);
+            p.txtMain = Color::rgb(252, 248, 255); p.txtMuted = Color::rgb(212, 186, 224); p.txtDim = Color::rgb(162, 136, 182);
+            p.bgAlpha = 0.95f; p.cardRad = 14.0f;
+            break;
+    }
+    return p;
+}
+
 // Detect whether NoExcuse-FG (in any of its supported filenames) is loaded and hosting the unified menu.
 static inline bool isNoExcuseFgHostPresent() {
     static std::atomic<uint64_t> s_lastCheck{0};
@@ -165,7 +304,7 @@ public:
     }
 
     void render(bool menuOpen, int srMode, int rcasValPct, int gameRcasPct, int selectedRow,
-                int hoverCtrl, int turboCaps, int& outW, int& outH) {
+                int hoverCtrl, int turboCaps, int themeId, int& outW, int& outH) {
         const bool hasTurbo = (turboCaps >= 1);
         const bool hasLite  = (turboCaps >= 2);
         auto srName = [](int m) -> const char* {
@@ -173,14 +312,14 @@ public:
             if (m == 1) return "FSR4-";
             return "FSR4+";
         };
+        const ThemePalette pal = getThemePalette(themeId);
+        const Color pink = pal.accPrimary, cyan = pal.accSecondary, gold = pal.accTertiary;
         ensureFonts();
         if (!menuOpen) {
             outW = OV_TOAST_W; outH = OV_TOAST_H;
             begin(outW, outH);
-            Color bgTop = Color::rgb(18, 10, 32), bgBot = Color::rgb(28, 12, 42);
-            Color pink = Color::rgb(255, 68, 166), cyan = Color::rgb(42, 226, 255), gold = Color::rgb(255, 174, 72);
             Color acc = (srMode == 2) ? gold : ((srMode == 1) ? cyan : pink);
-            fillRound(2, 2, (float)outW - 2, (float)outH - 2, 11.0f, bgTop, bgBot, 0.94f);
+            fillRound(2, 2, (float)outW - 2, (float)outH - 2, 11.0f, pal.bgTop, pal.bgBot, pal.bgAlpha);
             strokeRound(2, 2, (float)outW - 2, (float)outH - 2, 11.0f, 1.4f, acc, Color::lerp(acc, gold, 0.35f), 0.94f);
             fillRound(12, 15, 20, 23, 4.0f, acc, acc, 1.0f);
             char shShort[24];
@@ -189,7 +328,7 @@ public:
             else snprintf(shShort, sizeof(shShort), "%d%%", rcasValPct);
             char txt[80];
             snprintf(txt, sizeof(txt), "NoExcuse-SR: %s | RCAS: %s", srName(srMode), shShort);
-            drawText(m_fBold, 28, 12, txt, Color::rgb(255, 248, 254), 1.0f);
+            drawText(m_fBold, 28, 12, txt, pal.txtMain, 1.0f);
             finalizeBgra();
             return;
         }
@@ -197,16 +336,15 @@ public:
         outW = OV_MENU_W; outH = OV_MENU_H;
         begin(outW, outH);
         const float x0 = 4.0f, y0 = 4.0f, x1 = (float)outW - 4.0f, y1 = (float)outH - 4.0f;
-        // Exact Vice Sunset palette matching NoExcuse-FG's pixel-perfect menu
-        Color bgTop   = Color::rgb(16, 10, 28), bgBot  = Color::rgb(26, 12, 38);
-        Color hdrTop  = Color::rgb(44, 16, 54), hdrBot = Color::rgb(22, 12, 36);
-        Color trackBg = Color::rgb(12, 8, 22);
-        Color pillBg  = Color::rgb(36, 18, 54), pillRim = Color::rgb(142, 68, 152);
-        Color pink    = Color::rgb(255, 76, 172), cyan = Color::rgb(52, 232, 255), gold = Color::rgb(255, 184, 84);
-        Color txtMain = Color::rgb(252, 248, 255), txtMuted = Color::rgb(212, 186, 224), txtDim = Color::rgb(162, 136, 182);
+        // Theme-synced palette matching NoExcuse-FG / NoExcuse Launcher (defaults to Vice Sunset)
+        Color bgTop   = pal.bgTop,  bgBot  = pal.bgBot;
+        Color hdrTop  = pal.hdrTop, hdrBot = pal.hdrBot;
+        Color trackBg = pal.trackBg;
+        Color pillBg  = pal.pillBg, pillRim = pal.pillRim;
+        Color txtMain = pal.txtMain, txtMuted = pal.txtMuted, txtDim = pal.txtDim;
 
-        fillRound(x0, y0, x1, y1, 14.0f, bgTop, bgBot, 0.95f);
-        fillRoundTop(x0, y0, x1, y0 + 38.0f, 14.0f, hdrTop, hdrBot, 0.96f);
+        fillRound(x0, y0, x1, y1, pal.cardRad, bgTop, bgBot, pal.bgAlpha);
+        fillRoundTop(x0, y0, x1, y0 + 38.0f, pal.cardRad, hdrTop, hdrBot, 0.96f);
         const float bx0 = x0 + 16.0f, bx1 = x1 - 16.0f;
         for (int i = 0; i < 20; ++i) {
             float f = (i + 0.5f) / 20.0f;
@@ -214,7 +352,7 @@ public:
             float sw = (bx1 - bx0) / 20.0f;
             fillRound(bx0 + i * sw, y0 + 1.2f, bx0 + (i + 1) * sw + 0.6f, y0 + 3.6f, 0.8f, sc, sc, 0.98f);
         }
-        strokeRound(x0, y0, x1, y1, 14.0f, 1.45f, Color::lerp(pink, gold, 0.22f), Color::lerp(cyan, pink, 0.28f), 0.94f);
+        strokeRound(x0, y0, x1, y1, pal.cardRad, 1.45f, Color::lerp(pink, gold, 0.22f), Color::lerp(cyan, pink, 0.28f), 0.94f);
 
         drawText(m_fTitle, 21, 14, "NoExcuse", pink, 0.45f);
         drawText(m_fTitle, 20, 13, "NoExcuse", txtMain, 1.0f);
@@ -454,8 +592,14 @@ public:
         m_getGameSharp = ggsh;
     }
 
+    void setExternalMenuHost(bool active) {
+        m_externalHost.store(active, std::memory_order_release);
+        if (active) m_closeReq.store(true, std::memory_order_release);
+    }
+
     // Lock-free 1-instruction render-thread heartbeat! Spawns UI thread lazily on first dispatch.
     void onDispatchTick() {
+        if (m_externalHost.load(std::memory_order_acquire)) return;
         m_lastDispatchTick.store(GetTickCount64(), std::memory_order_relaxed);
         if (!m_threadStarted.load(std::memory_order_acquire)) {
             if (!m_threadStarted.exchange(true, std::memory_order_acq_rel)) {
@@ -482,6 +626,7 @@ private:
     std::atomic<uint64_t> m_lastDispatchTick{0};
     std::atomic<bool>     m_threadStarted{false};
     std::atomic<bool>     m_closeReq{false};
+    std::atomic<bool>     m_externalHost{false};
 
     static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (m == WM_NCHITTEST) return HTTRANSPARENT;
@@ -551,11 +696,11 @@ private:
         Canvas canvas;
         bool menuOpen = false;
         bool prevHome = false, prevUp = false, prevDown = false, prevLeft = false, prevRight = false, prevEnter = false, prevLBtn = false;
-        bool prev1 = false, prev2 = false;
+        bool prev1 = false, prev2 = false, prev3 = false;
         int selectedRow = 0;
         int hoverCtrl = -1;
         uint64_t toastUntil = 0;
-        int lastDrawnMode = -1, lastDrawnSharp = -99, lastDrawnGameSharp = -99, lastDrawnRow = -1, lastDrawnHover = -2;
+        int lastDrawnMode = -1, lastDrawnSharp = -99, lastDrawnGameSharp = -99, lastDrawnRow = -1, lastDrawnHover = -2, lastDrawnTheme = -1;
         bool lastDrawnMenu = false;
         int cachedW = 0, cachedH = 0;
         bool isShown = false;
@@ -575,9 +720,11 @@ private:
                 toastUntil = 0;
             }
 
-            // Auto-yield immediately if NoExcuse-FG is present in the process!
-            if (isNoExcuseFgHostPresent()) {
+            // Auto-yield immediately if an external host (OptiScaler plugin or NoExcuse-FG) owns our menu!
+            if (m_externalHost.load(std::memory_order_acquire) || isNoExcuseFgHostPresent()) {
                 if (isShown && hwnd) { ShowWindow(hwnd, SW_HIDE); isShown = false; }
+                menuOpen = false;
+                toastUntil = 0;
                 Sleep(150);
                 continue;
             }
@@ -596,6 +743,9 @@ private:
                 // Reset key edge states while alt-tabbed so returning doesn't trigger phantom keypress
                 prevHome = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
                 prevLBtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                prev1 = (GetAsyncKeyState('1') & 0x8000) != 0;
+                prev2 = (GetAsyncKeyState('2') & 0x8000) != 0;
+                prev3 = (GetAsyncKeyState('3') & 0x8000) != 0;
                 Sleep(60);
                 continue;
             }
@@ -616,6 +766,7 @@ private:
             int curMode = gm();
             int curSharp = gsh ? gsh() : -1;
             int gameSharp = ggsh ? ggsh() : -1;
+            int curTheme = pollSyncedOverlayTheme(now);
 
             if (rising(VK_HOME, prevHome)) {
                 menuOpen = !menuOpen;
@@ -635,6 +786,7 @@ private:
             bool kEnter = rising(VK_RETURN, prevEnter);
             bool k1     = rising('1', prev1);
             bool k2     = rising('2', prev2);
+            bool k3     = rising('3', prev3);
 
             if (menuOpen) {
                 if (kUp || kDown) selectedRow = (selectedRow == 0) ? 1 : 0;
@@ -649,6 +801,9 @@ private:
                         toastUntil = now + 2400ULL;
                     } else if (hasTurbo && k2) {
                         curMode = sm(1);
+                        toastUntil = now + 2400ULL;
+                    } else if (hasLite && k3) {
+                        curMode = sm(2);
                         toastUntil = now + 2400ULL;
                     }
                 } else if (ssh) {
@@ -702,15 +857,17 @@ private:
 
             bool needRedraw = (curMode != lastDrawnMode) || (curSharp != lastDrawnSharp) ||
                               (gameSharp != lastDrawnGameSharp) || (selectedRow != lastDrawnRow) ||
-                              (hoverCtrl != lastDrawnHover) || (menuOpen != lastDrawnMenu) || (cachedW == 0);
+                              (hoverCtrl != lastDrawnHover) || (menuOpen != lastDrawnMenu) ||
+                              (curTheme != lastDrawnTheme) || (cachedW == 0);
             if (needRedraw) {
-                canvas.render(menuOpen, curMode, curSharp, gameSharp, selectedRow, hoverCtrl, turboCaps, cachedW, cachedH);
+                canvas.render(menuOpen, curMode, curSharp, gameSharp, selectedRow, hoverCtrl, turboCaps, curTheme, cachedW, cachedH);
                 lastDrawnMode = curMode;
                 lastDrawnSharp = curSharp;
                 lastDrawnGameSharp = gameSharp;
                 lastDrawnRow = selectedRow;
                 lastDrawnHover = hoverCtrl;
                 lastDrawnMenu = menuOpen;
+                lastDrawnTheme = curTheme;
             }
 
             if (ensureWindowAndSurface(cachedW, cachedH)) {

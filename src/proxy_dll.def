@@ -15,3 +15,4 @@ EXPORTS
     NoExcuseSR_MenuGetCount
     NoExcuseSR_MenuGetRow
     NoExcuseSR_MenuAction
+    OptiPluginInit
