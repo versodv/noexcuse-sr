@@ -1,10 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    Universal 1-Click Game Installer for NoExcuse-SR v2.1.3 (FSR4+ & Flat Half-Width 12-Pass FSR4- for RDNA 3 & RDNA 2).
+    Universal 1-Click Game Installer for NoExcuse-SR v2.2.0 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2).
 
 .DESCRIPTION
     Automatically locates (or downloads from official AMD FidelityFX SDK v2.4.0) the official AMD FSR 4.1.2.4555
-    amd_fidelityfx_upscaler_dx12.dll, compiles all 384 unified shaders ONCE into %LOCALAPPDATA%\FSR412_RDNA3_Opt\,
+    amd_fidelityfx_upscaler_dx12.dll, compiles all 528 unified shaders ONCE into %LOCALAPPDATA%\FSR412_RDNA3_Opt\,
     auto-discovers installed FSR games across Steam, Epic, Xbox/Game Pass, GOG, Ubisoft, EA, DODI, FitGirl & custom folders,
     and automatically adapts to the game's FidelityFX DLL layout:
       1) Modular Upscaler DLL (amd_fidelityfx_upscaler_dx12.dll — any version: 4.1.2, 4.1.1, 4.0.x, 3.1.x -> upgraded to FSR 4.1.2!)
@@ -24,11 +24,11 @@ $ErrorActionPreference = "Stop"
 $ScriptDir  = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "FSR412_RDNA3_Opt"
 $FgCache    = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
-$ShaderPackVer = "v2.1.2"
-$CompatShaderPackVers = @("v2.1.2")
+$ShaderPackVer = "v2.2.0"
+$CompatShaderPackVers = @("v2.2.0")
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v2.1.3 — Universal FSR4+ / FSR4- Game Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v2.2.0 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Check if user opened install_game.bat directly inside an unextracted Windows ZIP preview
@@ -1023,7 +1023,7 @@ if ($GameDir) {
 }
 
 # =====================================================================
-# STEP 1/2: Global FSR 4.1.2 Core & 384-Shader Cache (%LOCALAPPDATA%\FSR412_RDNA3_Opt\)
+# STEP 1/2: Global FSR 4.1.2 Core & 528-Shader Cache (%LOCALAPPDATA%\FSR412_RDNA3_Opt\)
 # =====================================================================
 if (!$Uninstall) {
     New-Item -ItemType Directory -Force -Path $LocalCache | Out-Null
@@ -1050,7 +1050,7 @@ if (!$Uninstall) {
     $packFresh = (Test-Path $verCache) -and ($CompatShaderPackVers -contains (Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim())
     $hasPack   = (Test-Path $binCache) -and ((Get-Item $binCache).Length -gt 1MB) -and ($packFresh -or !(Test-Path $verCache))
 
-    Write-Host "[1/2] Checking global FSR 4.1.2 core & 384-shader cache..." -ForegroundColor Cyan
+    Write-Host "[1/2] Checking global FSR 4.1.2 core & 528-shader cache..." -ForegroundColor Cyan
 
     if (!$hasCore -or !$hasPack) {
         if (!$OfficialDll) {
@@ -1072,7 +1072,12 @@ if (!$Uninstall) {
             $OfficialDll = Find-OfficialFsr412InLibraries
         }
         if (!$OfficialDll) {
-            $OfficialDll = Prompt-OfficialFsr412Dll
+            if ($NoGui) {
+                Write-Host "[AUTO] Official AMD FSR 4.1.2 DLL not found locally — downloading from AMD FidelityFX SDK v2.4.0..." -ForegroundColor Cyan
+                $OfficialDll = Download-OfficialFsr412FromSdk
+            } else {
+                $OfficialDll = Prompt-OfficialFsr412Dll
+            }
             if (!$OfficialDll -and $NoGui -and [Environment]::UserInteractive) {
                 $OfficialDll = (Read-Host "Enter path to official AMD FSR 4.1.2 (~55 MB) DLL or FidelityFX-SDK .zip").Trim('"').Trim()
             }
@@ -1111,7 +1116,7 @@ if (!$Uninstall) {
             }
             if (!(Test-Path $DxcPath)) { throw "dxc.exe not found: $DxcPath" }
 
-            Write-Host "`nCompiling 384 unified shaders locally (FSR4+ & Flat FSR4-, ~60-90s one-time)..." -ForegroundColor Cyan
+            Write-Host "`nCompiling unified shaders locally in parallel (FSR4+ / FSR4- / FSR4- Lite, ~15-30s one-time)..." -ForegroundColor Cyan
             $txArgs = @($coreCache, $binCache, "--turbo", "--dxc", $DxcPath, "--shaders", $ShadersDir)
             if ($Rdna2) { $txArgs += "--rdna2" }
             & $TranspilerExe @txArgs
@@ -1121,7 +1126,7 @@ if (!$Uninstall) {
             Set-Content -Path $verCache -Value $ShaderPackVer -Encoding ASCII
         }
     }
-    Write-Host "[OK] Global FSR 4.1.2 core & 384-shader cache ready: $LocalCache" -ForegroundColor Green
+    Write-Host "[OK] Global FSR 4.1.2 core & 528-shader cache ready: $LocalCache" -ForegroundColor Green
 }
 
 # =====================================================================

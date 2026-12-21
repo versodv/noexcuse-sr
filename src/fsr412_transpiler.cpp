@@ -165,6 +165,43 @@ static bool runProcess(const std::string& exe, const std::string& args, const st
     return exitCode == 0;
 }
 
+struct DxcJob {
+    std::string args;
+    bool ok = false;
+};
+struct DxcPool {
+    std::string exe;
+    DxcJob* jobs = nullptr;
+    int count = 0;
+    LONG nextIdx = 0;
+};
+static DWORD WINAPI dxcWorkerProc(LPVOID param) {
+    auto* pool = reinterpret_cast<DxcPool*>(param);
+    while (true) {
+        LONG idx = InterlockedIncrement(&pool->nextIdx) - 1;
+        if (idx >= pool->count) break;
+        pool->jobs[idx].ok = runProcess(pool->exe, pool->jobs[idx].args);
+    }
+    return 0;
+}
+static bool runDxcBatch(const std::string& dxcExe, std::vector<DxcJob>& jobs) {
+    if (jobs.empty()) return true;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    int nThreads = (int)si.dwNumberOfProcessors;
+    if (nThreads > 12) nThreads = 12;
+    if (nThreads > (int)jobs.size()) nThreads = (int)jobs.size();
+    if (nThreads < 1) nThreads = 1;
+    DxcPool pool{ dxcExe, jobs.data(), (int)jobs.size(), 0 };
+    std::vector<HANDLE> th(nThreads);
+    for (int i = 0; i < nThreads; ++i) th[i] = CreateThread(nullptr, 0, dxcWorkerProc, &pool, 0, nullptr);
+    WaitForMultipleObjects(nThreads, th.data(), TRUE, INFINITE);
+    for (HANDLE h : th) CloseHandle(h);
+    bool allOk = true;
+    for (const auto& j : jobs) if (!j.ok) allOk = false;
+    return allOk;
+}
+
 static bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
@@ -473,14 +510,16 @@ int main(int argc, char** argv) {
         }
     }
     printf("  Target Arch  : %s%s\n",
-        useRdna2 ? "RDNA 2 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"
-                 : "RDNA 3 (v2.0.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)",
-        turboMode ? " + FSR4- (Half-Width 2x1 Full 12-Pass U-Net, Zero Sawtooth ~0.90ms)" : "");
+        useRdna2 ? "RDNA 2 (v2.2.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"
+                 : "RDNA 3 (v2.2.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)",
+        turboMode ? " + FSR4- (HW-12P+AG) + FSR4- Lite (QTR-12P+AG)" : "");
 
-    std::string prepassNeHlslB = (tmpDir / "prepass_ne_B.hlsl").string();
-    std::string prepassNeHlslA = (tmpDir / "prepass_ne_A.hlsl").string();
-    std::string prepassHwHlslB = (tmpDir / "prepass_hw_B.hlsl").string();
-    std::string prepassHwHlslA = (tmpDir / "prepass_hw_A.hlsl").string();
+    std::string prepassNeHlslB  = (tmpDir / "prepass_ne_B.hlsl").string();
+    std::string prepassNeHlslA  = (tmpDir / "prepass_ne_A.hlsl").string();
+    std::string prepassHwHlslB  = (tmpDir / "prepass_hw_B.hlsl").string();
+    std::string prepassHwHlslA  = (tmpDir / "prepass_hw_A.hlsl").string();
+    std::string prepassQtrHlslB = (tmpDir / "prepass_qtr_B.hlsl").string();
+    std::string prepassQtrHlslA = (tmpDir / "prepass_qtr_A.hlsl").string();
     if (!noexcuse::generatePrepassHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslB, false) ||
         !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassNeHlslA, false)) {
         fprintf(stderr, "ERROR: Failed to generate NoExcuse-SR prepass HLSL from %s\n", (shadersDir / "prepass_opt.hlsl").string().c_str());
@@ -488,8 +527,10 @@ int main(int argc, char** argv) {
     }
     if (turboMode &&
         (!noexcuse::generatePrepassHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassHwHlslB, true) ||
-         !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassHwHlslA, true))) {
-        fprintf(stderr, "ERROR: Failed to generate NoExcuse-SR Half-Width prepass HLSL\n");
+         !noexcuse::generatePrepassHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassHwHlslA, true) ||
+         !noexcuse::generatePrepassQtrHLSL(neModelB, (shadersDir / "prepass_opt.hlsl").string(), prepassQtrHlslB) ||
+         !noexcuse::generatePrepassQtrHLSL(neModelA, (shadersDir / "prepass_opt.hlsl").string(), prepassQtrHlslA))) {
+        fprintf(stderr, "ERROR: Failed to generate NoExcuse-SR FSR4- / FSR4- Lite prepass HLSL\n");
         return 1;
     }
 
@@ -497,32 +538,33 @@ int main(int argc, char** argv) {
         fsr4opt::CacheEntryHeader hdr;
         std::vector<uint8_t> optBytes;
     };
+    struct PendingEntry {
+        size_t capIdx;
+        uint32_t flags;
+        std::string tag;
+        std::string csoPath;
+        size_t jobIdx;
+    };
     std::vector<BuiltEntry> built;
+    std::vector<PendingEntry> pending;
+    std::vector<DxcJob> dxcJobs;
     bool allOk = true;
 
-    auto addHwEntry = [&](const CapturedShader& cs, uint32_t baseFlags, const std::string& tag,
-                          const std::string& hwCso, bool halfX) -> bool {
-        std::vector<uint8_t> hwBytes;
-        if (!readFileBytes(hwCso, hwBytes)) return false;
-        BuiltEntry beHw{};
-        memset(&beHw.hdr, 0, sizeof(beHw.hdr));
-        beHw.hdr.stockHash = cs.stockHash;
-        beHw.hdr.stockSize = static_cast<uint32_t>(cs.stockBytes.size());
-        beHw.hdr.optSize   = static_cast<uint32_t>(hwBytes.size());
-        beHw.hdr.flags     = baseFlags | fsr4opt::FLAG_TURBO_ODD_VARIANT | (halfX ? fsr4opt::FLAG_TURBO_HALF_X : 0u);
-        std::string hwTag  = tag + ":HW";
-        strncpy(beHw.hdr.name, hwTag.c_str(), sizeof(beHw.hdr.name) - 1);
-        beHw.optBytes = std::move(hwBytes);
-        built.push_back(std::move(beHw));
-        return true;
+    auto queueCompile = [&](size_t capIdx, uint32_t flags, const std::string& tag,
+                            const std::string& csoPath, const std::string& args) {
+        size_t jIdx = dxcJobs.size();
+        dxcJobs.push_back({ args, false });
+        pending.push_back({ capIdx, flags, tag, csoPath, jIdx });
     };
 
-    printf("\n=== Compiling %zu NoExcuse-SR Shaders (All 14 Passes x Dual Bucket x Model B/A) ===\n", g_captured.size());
+    printf("\n=== Generating HLSL & Parallel-Compiling %zu NoExcuse-SR Shaders (FSR4+%s) ===\n",
+        g_captured.size(), turboMode ? " + FSR4- + FSR4- Lite" : "");
     for (size_t i = 0; i < g_captured.size(); ++i) {
         const auto& cs = g_captured[i];
         const auto& neModel = cs.isModelA ? neModelA : neModelB;
-        const std::string& prepassNeHlsl = cs.isModelA ? prepassNeHlslA : prepassNeHlslB;
-        const std::string& prepassHwHlsl = cs.isModelA ? prepassHwHlslA : prepassHwHlslB;
+        const std::string& prepassNeHlsl  = cs.isModelA ? prepassNeHlslA  : prepassNeHlslB;
+        const std::string& prepassHwHlsl  = cs.isModelA ? prepassHwHlslA  : prepassHwHlslB;
+        const std::string& prepassQtrHlsl = cs.isModelA ? prepassQtrHlslA : prepassQtrHlslB;
         const char* bucketTag = cs.is1080p ? (cs.isModelA ? "A3" : "A") : (cs.isModelA ? "B3" : "B");
         std::string fullTag = std::string(bucketTag) + ":" + cs.name;
         std::string baseTmp = (tmpDir / ("s_" + std::to_string(i))).string();
@@ -530,8 +572,11 @@ int main(int argc, char** argv) {
         std::string optCso  = baseTmp + "_opt.cso";
         std::string hwHlsl  = baseTmp + "_hw.hlsl";
         std::string hwCso   = baseTmp + "_hw.cso";
+        std::string qtrHlsl = baseTmp + "_qtr.hlsl";
+        std::string qtrCso  = baseTmp + "_qtr.cso";
         uint32_t flags = (cs.is1080p ? fsr4opt::FLAG_BUCKET_1080P : 0u) | (cs.isModelA ? fsr4opt::FLAG_MODEL_A : 0u);
-        bool ok = false;
+        uint32_t hwSharedFlags = flags | fsr4opt::FLAG_TURBO_ODD_VARIANT | fsr4opt::FLAG_TURBO_HALF_X | fsr4opt::FLAG_TURBO_HALF_Y;
+        bool genOk = false;
 
         if (cs.name == "fsr4_model_v07_fp8_no_scale_prepass") {
             std::string commonArgs = std::string("-T cs_6_6 -E ") + cs.name + " -enable-16bit-types -O3 ";
@@ -543,59 +588,50 @@ int main(int argc, char** argv) {
             else if (cs.dispatchFlags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) commonArgs += "-DCOLOR_PQ ";
             else if (cs.createFlags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) commonArgs += "-DNON_LINEAR ";
             else if (!(cs.createFlags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) commonArgs += "-DNO_AUTO_EXPOSURE ";
-            std::string args = commonArgs + "\"" + prepassNeHlsl + "\" -Fo \"" + optCso + "\"";
             char flTag[48]; snprintf(flTag, sizeof(flTag), "[0x%X/d%X]", cs.createFlags, cs.dispatchFlags);
             fullTag += flTag;
-            ok = runProcess(dxcPath, args);
-            if (ok && turboMode) {
-                std::string hwArgs = commonArgs + "\"" + prepassHwHlsl + "\" -Fo \"" + hwCso + "\"";
-                ok = runProcess(dxcPath, hwArgs) && addHwEntry(cs, flags, fullTag, hwCso, false);
+            queueCompile(i, flags, fullTag, optCso, commonArgs + "\"" + prepassNeHlsl + "\" -Fo \"" + optCso + "\"");
+            if (turboMode) {
+                queueCompile(i, flags | fsr4opt::FLAG_TURBO_ODD_VARIANT, fullTag + ":HW", hwCso,
+                    commonArgs + "-DPREPASS_5TAP \"" + prepassHwHlsl + "\" -Fo \"" + hwCso + "\"");
+                queueCompile(i, flags | fsr4opt::FLAG_LITE_VARIANT, fullTag + ":QTR", qtrCso,
+                    commonArgs + "-DPREPASS_5TAP \"" + prepassQtrHlsl + "\" -Fo \"" + qtrCso + "\"");
             }
+            genOk = true;
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass3") {
-            if (noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl, false)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-            }
-            if (ok && turboMode) {
-                ok = noexcuse::generatePass3HLSL(neModel.p3_dn_hw, cs.is1080p, hwHlsl, true) &&
-                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            genOk = noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl, false);
+            if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (genOk && turboMode) {
+                genOk = noexcuse::generatePass3HLSL(neModel.p3_dn_hw, cs.is1080p, hwHlsl, true);
+                if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass6") {
-            // Wave64 Direct-Load DP4A beats Wave32 INT8 WMMA on BOTH RDNA 3 (-19%) and RDNA 2 (-41%) with 0 AmdExt!
-            if (noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl, false)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-            }
-            if (ok && turboMode) {
-                ok = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn_hw, cs.is1080p, hwHlsl, true) &&
-                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            genOk = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl, false);
+            if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (genOk && turboMode) {
+                genOk = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn_hw, cs.is1080p, hwHlsl, true);
+                if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass7") {
-            if (noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl, false)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-            }
-            if (ok && turboMode) {
-                ok = noexcuse::generatePass64HLSL(neModel.p7_hw, cs.name.c_str(), false, cs.is1080p, hwHlsl, true) &&
-                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            genOk = noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl, false);
+            if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (genOk && turboMode) {
+                genOk = noexcuse::generatePass64HLSL(neModel.p7_hw, cs.name.c_str(), false, cs.is1080p, hwHlsl, true);
+                if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass8") {
-            if (noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl, false)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-            }
-            if (ok && turboMode) {
-                ok = noexcuse::generatePass64HLSL(neModel.p8_hw, cs.name.c_str(), true, cs.is1080p, hwHlsl, true) &&
-                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            genOk = noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl, false);
+            if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (genOk && turboMode) {
+                genOk = noexcuse::generatePass64HLSL(neModel.p8_hw, cs.name.c_str(), true, cs.is1080p, hwHlsl, true);
+                if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass9") {
-            if (noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl, false)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-            }
-            if (ok && turboMode) {
-                ok = noexcuse::generatePass9HLSL(neModel.p9_hw, neModel.p9_up, cs.is1080p, hwHlsl, true) &&
-                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            genOk = noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl, false);
+            if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (genOk && turboMode) {
+                genOk = noexcuse::generatePass9HLSL(neModel.p9_hw, neModel.p9_up, cs.is1080p, hwHlsl, true);
+                if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass11") {
             std::string stockCso = baseTmp + "_stock.cso";
@@ -605,16 +641,13 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl)) {
                 noexcuse::parseStockLayout(stockLl, pl11);
             }
-            if (noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4, false)) {
-                ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-            }
-            if (ok && turboMode) {
-                ok = noexcuse::generatePass11HLSL(neModel.p11_hw, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true) &&
-                     runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                     addHwEntry(cs, flags, fullTag, hwCso, true);
+            genOk = noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4, false);
+            if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+            if (genOk && turboMode) {
+                genOk = noexcuse::generatePass11HLSL(neModel.p11_hw, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true);
+                if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else {
-            // Layout-parsed passes (pass1,2,4,5,10,12,postpass): read ONLY ScratchBuffer offsets/flags from stock DXIL!
             std::string stockCso = baseTmp + "_stock.cso";
             std::string stockLl  = baseTmp + "_stock.ll";
             noexcuse::PassLayout pl{};
@@ -622,14 +655,17 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl) &&
                 noexcuse::parseStockLayout(stockLl, pl)) {
                 if (cs.name == "fsr4_model_v07_fp8_no_scale_postpass") {
-                    // Wave64 Internal-FP16 dot2add + VGPR-diet + 9.1 KB Dual-Reuse LDS (covers Native AA 1.0x too!)
-                    if (noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl, 0u, false)) {
-                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                    }
-                    if (ok && turboMode) {
-                        ok = noexcuse::generatePostpassFP16HLSL(neModel, pl, hwHlsl, 0u, true) &&
-                             runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                             addHwEntry(cs, flags, fullTag, hwCso, false);
+                    genOk = noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl, 0u, false, false);
+                    if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    if (genOk && turboMode) {
+                        genOk = noexcuse::generatePostpassHwFP16HLSL(neModel, pl, hwHlsl, 0u, true) &&
+                                noexcuse::generatePostpassQtrFP16HLSL(neModel, pl, qtrHlsl, 0u, true);
+                        if (genOk) {
+                            queueCompile(i, flags | fsr4opt::FLAG_TURBO_ODD_VARIANT, fullTag + ":HW", hwCso,
+                                "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
+                            queueCompile(i, flags | fsr4opt::FLAG_LITE_VARIANT, fullTag + ":QTR", qtrCso,
+                                "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + qtrHlsl + "\" -Fo \"" + qtrCso + "\"");
+                        }
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass1" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass2" ||
@@ -638,13 +674,11 @@ int main(int argc, char** argv) {
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2 : neModel.p12;
                     const auto& qbHw = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1_hw
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2_hw : neModel.p12_hw;
-                    if (noexcuse::generatePass16HLSL(qb, pl, genHlsl, false)) {
-                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                    }
-                    if (ok && turboMode) {
-                        ok = noexcuse::generatePass16HLSL(qbHw, pl, hwHlsl, true) &&
-                             runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                             addHwEntry(cs, flags, fullTag, hwCso, true);
+                    genOk = noexcuse::generatePass16HLSL(qb, pl, genHlsl, false);
+                    if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    if (genOk && turboMode) {
+                        genOk = noexcuse::generatePass16HLSL(qbHw, pl, hwHlsl, true);
+                        if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass4" ||
                            cs.name == "fsr4_model_v07_fp8_no_scale_pass5" ||
@@ -653,34 +687,42 @@ int main(int argc, char** argv) {
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5 : neModel.p10;
                     const auto& qbHw = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4_hw
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5_hw : neModel.p10_hw;
-                    if (noexcuse::generatePass32HLSL(qb, pl, genHlsl, false)) {
-                        ok = runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
-                    }
-                    if (ok && turboMode) {
-                        ok = noexcuse::generatePass32HLSL(qbHw, pl, hwHlsl, true) &&
-                             runProcess(dxcPath, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"") &&
-                             addHwEntry(cs, flags, fullTag, hwCso, true);
+                    genOk = noexcuse::generatePass32HLSL(qb, pl, genHlsl, false);
+                    if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
+                    if (genOk && turboMode) {
+                        genOk = noexcuse::generatePass32HLSL(qbHw, pl, hwHlsl, true);
+                        if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
                     }
                 }
             }
         }
+        if (!genOk) {
+            fprintf(stderr, "  [%3zu/%3zu] GEN FAIL %-40s\n", i + 1, g_captured.size(), fullTag.c_str());
+            allOk = false;
+        }
+    }
 
+    auto dxcT0 = std::chrono::steady_clock::now();
+    printf("  Compiling %zu DXIL shaders in parallel via dxc.exe...\n", dxcJobs.size());
+    if (!runDxcBatch(dxcPath, dxcJobs)) allOk = false;
+    double dxcSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - dxcT0).count();
+    printf("  Parallel DXC finished in %.1f s\n", dxcSec);
+
+    for (const auto& pe : pending) {
+        const auto& cs = g_captured[pe.capIdx];
         std::vector<uint8_t> optBytes;
-        if (ok && readFileBytes(optCso, optBytes)) {
+        if (dxcJobs[pe.jobIdx].ok && readFileBytes(pe.csoPath, optBytes)) {
             BuiltEntry be{};
             memset(&be.hdr, 0, sizeof(be.hdr));
             be.hdr.stockHash = cs.stockHash;
             be.hdr.stockSize = static_cast<uint32_t>(cs.stockBytes.size());
             be.hdr.optSize   = static_cast<uint32_t>(optBytes.size());
-            be.hdr.flags     = flags;
-            strncpy(be.hdr.name, fullTag.c_str(), sizeof(be.hdr.name) - 1);
+            be.hdr.flags     = pe.flags;
+            strncpy(be.hdr.name, pe.tag.c_str(), sizeof(be.hdr.name) - 1);
             be.optBytes = std::move(optBytes);
-            printf("  [%2zu/%2zu] OK   %-40s hash=%016llX (%6u B -> %6u B)\n",
-                i + 1, g_captured.size(), fullTag.c_str(),
-                (unsigned long long)be.hdr.stockHash, be.hdr.stockSize, be.hdr.optSize);
             built.push_back(std::move(be));
         } else {
-            fprintf(stderr, "  [%2zu/%2zu] FAIL %-40s\n", i + 1, g_captured.size(), fullTag.c_str());
+            fprintf(stderr, "  FAIL %-44s\n", pe.tag.c_str());
             allOk = false;
         }
     }

@@ -839,7 +839,7 @@ static inline NoExcuseModel calibrateAndQuantize(const FSR4ModelFP8& m, float hr
         return out;
     };
 
-    // Model B: 3 diverse scenes at 1.5x (171x96->256x144) — proven optimal for both 1.5x Quality (+1.06 dB) and 2.0x Perf (+1.56 dB, +4.81 dB MoireHF).
+    // Model B: 3 diverse scenes at 1.5x (171x96->256x144) â€” proven optimal for both 1.5x Quality (+1.06 dB) and 2.0x Perf (+1.56 dB, +4.81 dB MoireHF).
     // Model A (3.0x UP): 3 diverse scenes at 3.0x with 128x72->384x216 so fine wires/speculars are not aliased away during calibration.
     const int W = isModelA ? 384 : 256;
     const int H = isModelA ? 216 : 144;
@@ -1621,6 +1621,120 @@ static inline bool generatePrepassHLSL(const NoExcuseModel& nm, const std::strin
         uint outAddr = (outY0 + 1u) * STRIDE16 + (hwX << 4u) + 16u;
         ScratchBuffer.Store4(outAddr, packed);)HLSL";
     src.replace(hwStart, hwEnd - hwStart, hwRepl);
+    return writeTextFile(outPath, src);
+}
+
+// FSR4- Lite (Quarter 2x2 isotropic avg-pool) Prepass: writes (qW, qH) into ScratchBuffer[0..7]
+static inline bool generatePrepassQtrHLSL(const NoExcuseModel& nm, const std::string& templatePath, const std::string& outPath) {
+    if (!generatePrepassHLSL(nm, templatePath, outPath, false)) return false;
+    std::string src;
+    { std::ifstream f(outPath); if (!f) return false; src.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); }
+    size_t bStart = src.find("if (gtid < 64u)");
+    size_t bEnd   = src.find("#ifdef TURBO_ODD_WARP", bStart);
+    if (bEnd != std::string::npos) {
+        bEnd = src.find("#endif", bEnd);
+        if (bEnd != std::string::npos) bEnd += 6;
+    }
+    if (bStart == std::string::npos || bEnd == std::string::npos || bEnd <= bStart) return false;
+    std::string qtrRepl = R"HLSL(if (gtid < 16u)
+    {
+        uint qx2   = (gtid & 3u) << 1u;
+        uint qy2   = (gtid >> 2u) << 1u;
+        uint halfW = width >> 1u;
+        uint halfH = height >> 1u;
+        uint qW    = (halfW + 1u) >> 1u;
+        uint qH    = (halfH + 1u) >> 1u;
+        uint outX  = (gid.x << 3u) | qx2;
+        uint outY  = (gid.y << 3u) | qy2;
+        if ((gid.x | gid.y | gtid) == 0u) {
+            ScratchBuffer.Store2(0u, uint2(qW, qH));
+        }
+        if (outX >= halfW || outY >= halfH)
+            return;
+
+        uint i00 = (qy2 << 3u) | qx2;
+        uint i10 = i00 | 1u;
+        uint i01 = i00 | 8u;
+        uint i11 = i00 | 9u;
+        bool okX = (outX + 1u) < halfW;
+        bool okY = (outY + 1u) < halfH;
+
+        uint4 p0 = sF[0][i00], p1 = sF[1][i00], p2 = sF[2][i00], p3 = sF[3][i00];
+        half2 a0 = UnpackHalf2(p0.x), a1 = UnpackHalf2(p0.y), a2 = UnpackHalf2(p0.z), a3 = UnpackHalf2(p0.w);
+        half2 b0 = UnpackHalf2(p1.x), b1 = UnpackHalf2(p1.y), b2 = UnpackHalf2(p1.z), b3 = UnpackHalf2(p1.w);
+        half2 c0 = UnpackHalf2(p2.x), c1 = UnpackHalf2(p2.y), c2 = UnpackHalf2(p2.z), c3 = UnpackHalf2(p2.w);
+        half2 d0 = UnpackHalf2(p3.x), d1 = UnpackHalf2(p3.y), d2 = UnpackHalf2(p3.z), d3 = UnpackHalf2(p3.w);
+
+        if (okX && okY)
+        {
+            {
+                uint4 q0 = sF[0][i10], q1 = sF[1][i10], q2 = sF[2][i10], q3 = sF[3][i10];
+                a0 += UnpackHalf2(q0.x); a1 += UnpackHalf2(q0.y); a2 += UnpackHalf2(q0.z); a3 += UnpackHalf2(q0.w);
+                b0 += UnpackHalf2(q1.x); b1 += UnpackHalf2(q1.y); b2 += UnpackHalf2(q1.z); b3 += UnpackHalf2(q1.w);
+                c0 += UnpackHalf2(q2.x); c1 += UnpackHalf2(q2.y); c2 += UnpackHalf2(q2.z); c3 += UnpackHalf2(q2.w);
+                d0 += UnpackHalf2(q3.x); d1 += UnpackHalf2(q3.y); d2 += UnpackHalf2(q3.z); d3 += UnpackHalf2(q3.w);
+            }
+            {
+                uint4 r0 = sF[0][i01], r1 = sF[1][i01], r2 = sF[2][i01], r3 = sF[3][i01];
+                a0 += UnpackHalf2(r0.x); a1 += UnpackHalf2(r0.y); a2 += UnpackHalf2(r0.z); a3 += UnpackHalf2(r0.w);
+                b0 += UnpackHalf2(r1.x); b1 += UnpackHalf2(r1.y); b2 += UnpackHalf2(r1.z); b3 += UnpackHalf2(r1.w);
+                c0 += UnpackHalf2(r2.x); c1 += UnpackHalf2(r2.y); c2 += UnpackHalf2(r2.z); c3 += UnpackHalf2(r2.w);
+                d0 += UnpackHalf2(r3.x); d1 += UnpackHalf2(r3.y); d2 += UnpackHalf2(r3.z); d3 += UnpackHalf2(r3.w);
+            }
+            {
+                uint4 t0 = sF[0][i11], t1 = sF[1][i11], t2 = sF[2][i11], t3 = sF[3][i11];
+                a0 = (a0 + UnpackHalf2(t0.x)) * half(0.25h); a1 = (a1 + UnpackHalf2(t0.y)) * half(0.25h);
+                a2 = (a2 + UnpackHalf2(t0.z)) * half(0.25h); a3 = (a3 + UnpackHalf2(t0.w)) * half(0.25h);
+                b0 = (b0 + UnpackHalf2(t1.x)) * half(0.25h); b1 = (b1 + UnpackHalf2(t1.y)) * half(0.25h);
+                b2 = (b2 + UnpackHalf2(t1.z)) * half(0.25h); b3 = (b3 + UnpackHalf2(t1.w)) * half(0.25h);
+                c0 = (c0 + UnpackHalf2(t2.x)) * half(0.25h); c1 = (c1 + UnpackHalf2(t2.y)) * half(0.25h);
+                c2 = (c2 + UnpackHalf2(t2.z)) * half(0.25h); c3 = (c3 + UnpackHalf2(t2.w)) * half(0.25h);
+                d0 = (d0 + UnpackHalf2(t3.x)) * half(0.25h); d1 = (d1 + UnpackHalf2(t3.y)) * half(0.25h);
+                d2 = (d2 + UnpackHalf2(t3.z)) * half(0.25h); d3 = (d3 + UnpackHalf2(t3.w)) * half(0.25h);
+            }
+        }
+
+        float acc[16];
+        [unroll]
+        for (uint oc = 0u; oc < 16u; ++oc)
+        {
+            uint4 w00 = NE_PRE_W[oc * 2u + 0u];
+            uint4 w10 = NE_PRE_W[oc * 2u + 1u];
+            uint4 w01 = NE_PRE_W[32u + oc * 2u + 0u];
+            uint4 w11 = NE_PRE_W[32u + oc * 2u + 1u];
+
+            float s00 = dot2add(UnpackHalf2(w00.x), a0, 0.0f);
+            s00 = dot2add(UnpackHalf2(w00.y), a1, s00);
+            s00 = dot2add(UnpackHalf2(w00.z), a2, s00);
+            s00 = dot2add(UnpackHalf2(w00.w), a3, s00);
+
+            float s10 = dot2add(UnpackHalf2(w10.x), b0, 0.0f);
+            s10 = dot2add(UnpackHalf2(w10.y), b1, s10);
+            s10 = dot2add(UnpackHalf2(w10.z), b2, s10);
+            s10 = dot2add(UnpackHalf2(w10.w), b3, s10);
+
+            float s01 = dot2add(UnpackHalf2(w01.x), c0, 0.0f);
+            s01 = dot2add(UnpackHalf2(w01.y), c1, s01);
+            s01 = dot2add(UnpackHalf2(w01.z), c2, s01);
+            s01 = dot2add(UnpackHalf2(w01.w), c3, s01);
+
+            float s11 = dot2add(UnpackHalf2(w11.x), d0, 0.0f);
+            s11 = dot2add(UnpackHalf2(w11.y), d1, s11);
+            s11 = dot2add(UnpackHalf2(w11.z), d2, s11);
+            s11 = dot2add(UnpackHalf2(w11.w), d3, s11);
+
+            acc[oc] = (s00 + s10) + (s01 + s11);
+        }
+
+        uint4 packed;
+        packed.x = uint(pack_clamp_s8(int4(round((float4(acc[0],  acc[1],  acc[2],  acc[3])  + NE_PRE_B[0]) * NE_INV_S_PRE[0]))));
+        packed.y = uint(pack_clamp_s8(int4(round((float4(acc[4],  acc[5],  acc[6],  acc[7])  + NE_PRE_B[1]) * NE_INV_S_PRE[1]))));
+        packed.z = uint(pack_clamp_s8(int4(round((float4(acc[8],  acc[9],  acc[10], acc[11]) + NE_PRE_B[2]) * NE_INV_S_PRE[2]))));
+        packed.w = uint(pack_clamp_s8(int4(round((float4(acc[12], acc[13], acc[14], acc[15]) + NE_PRE_B[3]) * NE_INV_S_PRE[3]))));
+
+        uint outAddr = ((outY >> 1u) + 1u) * STRIDE16 + ((outX >> 1u) << 4u) + 16u;
+        ScratchBuffer.Store4(outAddr, packed);)HLSL";
+    src.replace(bStart, bEnd - bStart, qtrRepl);
     return writeTextFile(outPath, src);
 }
 
@@ -3098,6 +3212,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     return writeTextFile(outPath, os.str());
 }
 
+
 // ============================================================================
 // 13B. POSTPASS RDNA 2 (Wave64 Zero-Alloca DP4A + 9 KB Dual-Reuse LDS + Folded exp2, ZERO WMMA!)
 // ============================================================================
@@ -3468,6 +3583,7 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     return writeTextFile(outPath, os.str());
 }
 
+
 // ============================================================================
 // 14. HYBRID INTERNAL-FP16 PASS 1, 2, 12 (Wave64 Direct-Load dot2add, Scratch=INT8, 0 WMMA, 0 alloca)
 // ============================================================================
@@ -3645,7 +3761,7 @@ void )HLSL" << pl.entryName << "(uint3 gid : SV_GroupID, uint gtid : SV_GroupInd
 // ============================================================================
 // 15. HYBRID INTERNAL-FP16 POSTPASS (Wave64 dot2add + 9 KB Dual-Reuse LDS + Folded exp2, 0 WMMA, 0 alloca)
 // ============================================================================
-static inline bool generatePostpassFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u, bool halfWidth = false) {
+static inline bool generatePostpassFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u, bool halfWidth = false, bool enableAlphaGuard = false) {
     const auto& fb = nm.pp_f16;
     float maxW1 = 1e-7f;
     for (int t = 0; t < 9; ++t)
@@ -4167,7 +4283,165 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
     }
 }
 )HLSL";
-    return writeTextFile(outPath, os.str());
+    std::string body = os.str();
+    if (enableAlphaGuard) {
+        const std::string guardCode =
+            "            float3 repC = float3(r_reprojected_color.Load(int3(ox, oy, 0)));\n"
+            "            if (reset == 0u) {\n"
+            "                float3 ex = max(cMin - repC, 0.0f) + max(repC - cMax, 0.0f);\n"
+            "                float oob = max(ex.x, max(ex.y, ex.z));\n"
+            "                float span = length(cMax - cMin);\n"
+            "                float edgeGate = saturate((span - 0.04f) * 8.333333f);\n"
+            "                float netGate  = saturate((alpha - 0.30f) * 4.0f);\n"
+            "                float cons = exp2(-129.8426f * oob);\n"
+            "                alpha = lerp(alpha, max(alpha, 0.95f), edgeGate * netGate * cons);\n"
+            "            }\n";
+        const std::string ldsSum = "float3 sumC = float3(0.0f, 0.0f, 0.0f);\n            float  sumW = 0.0f;\n            int rowBase =";
+        size_t p1 = body.find(ldsSum);
+        if (p1 == std::string::npos) return false;
+        body.replace(p1, ldsSum.size(), "float3 sumC = float3(0.0f, 0.0f, 0.0f);\n            float3 cMin = float3(1e9f, 1e9f, 1e9f), cMax = float3(-1e9f, -1e9f, -1e9f);\n            float  sumW = 0.0f;\n            int rowBase =");
+        const std::string ldsAcc = "sumC += c0 * w0 + c1 * w1 + c2 * w2;";
+        size_t p2 = body.find(ldsAcc);
+        if (p2 == std::string::npos) return false;
+        body.replace(p2, ldsAcc.size(), "cMin = min(cMin, min(c0, min(c1, c2)));\n                cMax = max(cMax, max(c0, max(c1, c2)));\n                sumC += c0 * w0 + c1 * w1 + c2 * w2;");
+        const std::string fbSum = "float3 sumC = float3(0.0f, 0.0f, 0.0f);\n            float  sumW = 0.0f;\n            [loop]";
+        size_t p3 = body.find(fbSum);
+        if (p3 == std::string::npos) return false;
+        body.replace(p3, fbSum.size(), "float3 sumC = float3(0.0f, 0.0f, 0.0f);\n            float3 cMin = float3(1e9f, 1e9f, 1e9f), cMax = float3(-1e9f, -1e9f, -1e9f);\n            float  sumW = 0.0f;\n            [loop]");
+        const std::string fbAcc = "sumC += tc * w; sumW += w;";
+        size_t p4 = body.find(fbAcc);
+        if (p4 == std::string::npos) return false;
+        body.replace(p4, fbAcc.size(), "cMin = min(cMin, tc); cMax = max(cMax, tc);\n                    sumC += tc * w; sumW += w;");
+        const std::string repLine = "            float3 repC = float3(r_reprojected_color.Load(int3(ox, oy, 0)));\n";
+        int nRep = 0; size_t pos = 0;
+        while ((pos = body.find(repLine, pos)) != std::string::npos) {
+            body.replace(pos, repLine.size(), guardCode);
+            pos += guardCode.size();
+            nRep++;
+        }
+        if (nRep != 2) return false;
+    }
+    return writeTextFile(outPath, body);
+}
+
+// FSR4- Half-Width (2x1) Postpass: built on exact sMem[1168] (9.1 KB LDS, full FSR4+ occupancy!)
+// Loads 18x10 raw int8 into sMem[808..1167], expands directly to 18x18 packed int8 in sMem[0..647]
+// using integer 3:1 bilinear blending, then reuses the EXACT FSR4+ AccTap16F + W2/W3/W4 + AlphaGuard D!
+static inline bool generatePostpassHwFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u, bool enableAlphaGuard = true) {
+    if (!generatePostpassFP16HLSL(nm, pl, outPath, inBaseOverride, false, enableAlphaGuard)) return false;
+    std::string src;
+    { std::ifstream f(outPath); if (!f) return false; src.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); }
+    size_t lStart = src.find("void LoadScratchElem(");
+    size_t lEnd   = src.find("\n[WaveSize(64)]", lStart);
+    if (lStart == std::string::npos || lEnd == std::string::npos || lEnd <= lStart) return false;
+    std::ostringstream fn;
+    fn << "void LoadHwRaw(uint idx, uint gx8, uint gy16, int halfW, int halfH) {\n"
+       << "    uint ty = idx / 10u, cx = idx - ty * 10u;\n"
+       << "    int sy = int(gy16) + int(ty) - 1;\n"
+       << "    int hwW = (halfW + 1) >> 1;\n"
+       << "    uint4 v = uint4(0u, 0u, 0u, 0u);\n"
+       << "    if (sy >= 0 && sy < halfH && hwW > 0) {\n"
+       << "        int hwX = clamp(int(gx8) + int(cx) - 1, 0, hwW - 1);\n"
+       << "        v = ScratchBuffer.Load4(" << inBaseOverride << "u + uint(sy + 1) * " << pl.rowStride << "u + uint(hwX + 1) * 16u);\n"
+       << "    }\n"
+       << "    uint b = 808u + idx * 2u;\n"
+       << "    sMem[b + 0u] = v.xy; sMem[b + 1u] = v.zw;\n"
+       << "}\n"
+       << "uint BlendI8_31(uint pA, uint pB) {\n"
+       << "    int4 a = unpack_s8s32(int8_t4_packed(pA));\n"
+       << "    int4 b = unpack_s8s32(int8_t4_packed(pB));\n"
+       << "    return uint(pack_clamp_s8((a * 3 + b + 2) >> 2));\n"
+       << "}\n"
+       << "void ExpandHwToI8(uint idx, uint gx16, uint gy16, int halfW, int halfH) {\n"
+       << "    uint ty = idx / 18u, tx = idx - ty * 18u;\n"
+       << "    int sx = int(gx16) + int(tx) - 1, sy = int(gy16) + int(ty) - 1;\n"
+       << "    uint b = idx * 2u;\n"
+       << "    if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {\n"
+       << "        uint cxA = (tx + 1u) >> 1u, cxB = ((tx & 1u) != 0u) ? (cxA - 1u) : (cxA + 1u);\n"
+       << "        uint iA = 808u + (ty * 10u + cxA) * 2u;\n"
+       << "        uint iB = 808u + (ty * 10u + cxB) * 2u;\n"
+       << "        { uint2 a = sMem[iA], c = sMem[iB];\n"
+       << "          sMem[b + 0u] = uint2(BlendI8_31(a.x, c.x), BlendI8_31(a.y, c.y)); }\n"
+       << "        { uint2 a = sMem[iA + 1u], c = sMem[iB + 1u];\n"
+       << "          sMem[b + 1u] = uint2(BlendI8_31(a.x, c.x), BlendI8_31(a.y, c.y)); }\n"
+       << "    } else {\n"
+       << "        sMem[b + 0u] = uint2(0u, 0u); sMem[b + 1u] = uint2(0u, 0u);\n"
+       << "    }\n"
+       << "}\n";
+    src.replace(lStart, lEnd - lStart, fn.str());
+    const std::string oldCall =
+        "LoadScratchElem(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+        "    if (gtid < 68u) LoadScratchElem(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));";
+    size_t cPos = src.find(oldCall);
+    if (cPos == std::string::npos) return false;
+    const std::string newCall =
+        "if (gtid < 180u) LoadHwRaw(gtid, gid.x * 8u, gid.y * 16u, int(halfW), int(halfH));\n"
+        "    GroupMemoryBarrierWithGroupSync();\n"
+        "    ExpandHwToI8(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+        "    if (gtid < 68u) ExpandHwToI8(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));";
+    src.replace(cPos, oldCall.size(), newCall);
+    return writeTextFile(outPath, src);
+}
+
+// FSR4- Lite Quarter 2x2 Postpass: built on exact sMem[1168] (9.1 KB LDS, full FSR4+ occupancy!)
+// Loads 10x10 raw int8 into sMem[968..1167], expands directly to 18x18 packed int8 in sMem[0..647]
+// using integer 9:3:3:1 bilinear blending, then reuses the EXACT FSR4+ AccTap16F + W2/W3/W4 + AlphaGuard D!
+static inline bool generatePostpassQtrFP16HLSL(const NoExcuseModel& nm, const PassLayout& pl, const std::string& outPath, uint32_t inBaseOverride = 0u, bool enableAlphaGuard = true) {
+    if (!generatePostpassFP16HLSL(nm, pl, outPath, inBaseOverride, false, enableAlphaGuard)) return false;
+    std::string src;
+    { std::ifstream f(outPath); if (!f) return false; src.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); }
+    size_t lStart = src.find("void LoadScratchElem(");
+    size_t lEnd   = src.find("\n[WaveSize(64)]", lStart);
+    if (lStart == std::string::npos || lEnd == std::string::npos || lEnd <= lStart) return false;
+    std::ostringstream fn;
+    fn << "void LoadQtrRaw(uint idx, uint qgx, uint qgy, int halfW, int halfH) {\n"
+       << "    uint ty = idx / 10u, cx = idx - ty * 10u;\n"
+       << "    int qW = (halfW + 1) >> 1, qH = (halfH + 1) >> 1;\n"
+       << "    int qx = clamp(int(qgx) + int(cx) - 1, 0, max(qW - 1, 0));\n"
+       << "    int qy = clamp(int(qgy) + int(ty) - 1, 0, max(qH - 1, 0));\n"
+       << "    uint4 v = ScratchBuffer.Load4(" << inBaseOverride << "u + uint(qy + 1) * " << pl.rowStride << "u + uint(qx + 1) * 16u);\n"
+       << "    uint b = 968u + idx * 2u;\n"
+       << "    sMem[b + 0u] = v.xy; sMem[b + 1u] = v.zw;\n"
+       << "}\n"
+       << "uint BlendI8_9331(uint p00, uint p10, uint p01, uint p11) {\n"
+       << "    int4 a = unpack_s8s32(int8_t4_packed(p00));\n"
+       << "    int4 b = unpack_s8s32(int8_t4_packed(p10));\n"
+       << "    int4 c = unpack_s8s32(int8_t4_packed(p01));\n"
+       << "    int4 d = unpack_s8s32(int8_t4_packed(p11));\n"
+       << "    return uint(pack_clamp_s8((a * 9 + b * 3 + c * 3 + d + 8) >> 4));\n"
+       << "}\n"
+       << "void ExpandQtrToI8(uint idx, uint gx16, uint gy16, int halfW, int halfH) {\n"
+       << "    uint ty = idx / 18u, tx = idx - ty * 18u;\n"
+       << "    int sx = int(gx16) + int(tx) - 1, sy = int(gy16) + int(ty) - 1;\n"
+       << "    uint b = idx * 2u;\n"
+       << "    if (sx >= 0 && sx < halfW && sy >= 0 && sy < halfH) {\n"
+       << "        uint cxA = (tx + 1u) >> 1u, cxB = ((tx & 1u) != 0u) ? (cxA - 1u) : (cxA + 1u);\n"
+       << "        uint cyA = (ty + 1u) >> 1u, cyB = ((ty & 1u) != 0u) ? (cyA - 1u) : (cyA + 1u);\n"
+       << "        uint i00 = 968u + (cyA * 10u + cxA) * 2u;\n"
+       << "        uint i10 = 968u + (cyA * 10u + cxB) * 2u;\n"
+       << "        uint i01 = 968u + (cyB * 10u + cxA) * 2u;\n"
+       << "        uint i11 = 968u + (cyB * 10u + cxB) * 2u;\n"
+       << "        { uint2 a = sMem[i00], c = sMem[i10], e = sMem[i01], g = sMem[i11];\n"
+       << "          sMem[b + 0u] = uint2(BlendI8_9331(a.x, c.x, e.x, g.x), BlendI8_9331(a.y, c.y, e.y, g.y)); }\n"
+       << "        { uint2 a = sMem[i00+1u], c = sMem[i10+1u], e = sMem[i01+1u], g = sMem[i11+1u];\n"
+       << "          sMem[b + 1u] = uint2(BlendI8_9331(a.x, c.x, e.x, g.x), BlendI8_9331(a.y, c.y, e.y, g.y)); }\n"
+       << "    } else {\n"
+       << "        sMem[b + 0u] = uint2(0u, 0u); sMem[b + 1u] = uint2(0u, 0u);\n"
+       << "    }\n"
+       << "}\n";
+    src.replace(lStart, lEnd - lStart, fn.str());
+    const std::string oldCall =
+        "LoadScratchElem(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+        "    if (gtid < 68u) LoadScratchElem(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));";
+    size_t cPos = src.find(oldCall);
+    if (cPos == std::string::npos) return false;
+    const std::string newCall =
+        "if (gtid < 100u) LoadQtrRaw(gtid, gid.x * 8u, gid.y * 8u, int(halfW), int(halfH));\n"
+        "    GroupMemoryBarrierWithGroupSync();\n"
+        "    ExpandQtrToI8(gtid, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));\n"
+        "    if (gtid < 68u) ExpandQtrToI8(gtid + 256u, gid.x * 16u, gid.y * 16u, int(halfW), int(halfH));";
+    src.replace(cPos, oldCall.size(), newCall);
+    return writeTextFile(outPath, src);
 }
 
 // ============================================================================
@@ -4641,5 +4915,6 @@ void fsr4_model_v07_fp8_no_scale_postpass(uint3 gid : SV_GroupID, uint gtid : SV
 )HLSL";
     return writeTextFile(outPath, os.str());
 }
+
 
 } // namespace noexcuse

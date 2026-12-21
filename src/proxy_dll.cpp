@@ -55,9 +55,12 @@ struct ShaderKeyHash {
 };
 
 struct TurboSwapPair {
-    ID3D12PipelineState* evenPso = nullptr;
-    ID3D12PipelineState* oddPso  = nullptr;
-    bool                 halfX   = false;
+    ID3D12PipelineState* evenPso   = nullptr;
+    ID3D12PipelineState* oddPso    = nullptr; // Mode 1: FSR4- (HW-12P)
+    ID3D12PipelineState* litePso   = nullptr; // Mode 2: FSR4- Lite (QTR-12P; may alias oddPso!)
+    bool                 oddHalfX  = false;
+    bool                 liteHalfX = false;
+    bool                 liteHalfY = false;
 };
 
 struct TurboPsoTable {
@@ -68,27 +71,38 @@ struct TurboPsoTable {
     uint32_t             nSwaps = 0;
     uint32_t             nSkips = 0;
 
-    void addSwap(ID3D12PipelineState* ev, ID3D12PipelineState* od, bool halfX = false) {
+    void addSwap(ID3D12PipelineState* ev, ID3D12PipelineState* od, bool oddHalfX = false,
+                 ID3D12PipelineState* lt = nullptr, bool liteHalfX = false, bool liteHalfY = false) {
         for (uint32_t i = 0; i < nSwaps; ++i) {
             if (swaps[i].evenPso == ev) {
-                if (od && od != swaps[i].oddPso) od->Release();
+                if (lt && lt != od && lt != swaps[i].litePso && lt != swaps[i].oddPso) lt->Release();
+                if (od && od != swaps[i].oddPso && od != swaps[i].litePso) od->Release();
                 return;
             }
         }
-        if (nSwaps < MAX_SWAPS) swaps[nSwaps++] = { ev, od, halfX };
-        else if (od) od->Release();
+        if (nSwaps < MAX_SWAPS) swaps[nSwaps++] = { ev, od, lt, oddHalfX, liteHalfX, liteHalfY };
+        else {
+            if (lt && lt != od) lt->Release();
+            if (od) od->Release();
+        }
     }
     void addSkip(ID3D12PipelineState* p) {
         for (uint32_t i = 0; i < nSkips; ++i) if (skips[i] == p) return;
         if (nSkips < MAX_SKIPS) skips[nSkips++] = p;
     }
     void mergeFrom(const TurboPsoTable& src) {
-        for (uint32_t i = 0; i < src.nSwaps; ++i) addSwap(src.swaps[i].evenPso, src.swaps[i].oddPso, src.swaps[i].halfX);
+        for (uint32_t i = 0; i < src.nSwaps; ++i) {
+            const auto& s = src.swaps[i];
+            addSwap(s.evenPso, s.oddPso, s.oddHalfX, s.litePso, s.liteHalfX, s.liteHalfY);
+        }
         for (uint32_t i = 0; i < src.nSkips; ++i) addSkip(src.skips[i]);
     }
     void releaseOwned() {
         for (uint32_t i = 0; i < nSwaps; ++i) {
-            if (swaps[i].oddPso) { swaps[i].oddPso->Release(); swaps[i].oddPso = nullptr; }
+            if (swaps[i].litePso && swaps[i].litePso != swaps[i].oddPso) swaps[i].litePso->Release();
+            if (swaps[i].oddPso) swaps[i].oddPso->Release();
+            swaps[i].oddPso = nullptr;
+            swaps[i].litePso = nullptr;
         }
         nSwaps = 0;
         nSkips = 0;
@@ -150,7 +164,8 @@ static std::mutex g_initMtx;
 static bool g_initialized = false;
 static bool g_needsAmdExt = false;
 static bool g_hasTurboOdd = false;
-static std::atomic<int>      g_srMode{0}; // 0 = FSR4+ (default, Exact Hybrid), 1 = FSR4- (Half-Width 12P)
+static bool g_hasLite = false;
+static std::atomic<int>      g_srMode{0}; // 0 = FSR4+ (Exact Hybrid), 1 = FSR4- (HW-12P), 2 = FSR4- Lite (QTR-12P)
 static std::atomic<int>      g_srSharpness{-1}; // -1 = Auto (game default), 0 = Force Off, 1..100 = Force RCAS (%)
 static std::atomic<int>      g_gameSharpness{-1}; // -1 = unknown yet, 0 = game RCAS Off, 1..100 = game RCAS (%)
 static std::atomic<uint64_t> g_lastSrDispatchTick{0};
@@ -187,9 +202,10 @@ static thread_local int t_missedCount = 0;
 static thread_local int t_fallbackCount = 0;
 static thread_local bool t_forceStock = false;
 static thread_local uint32_t t_useModelA = 0;
-static thread_local bool t_oddFrameActive = false;
+static thread_local int t_activeSrMode = 0;
 static thread_local bool t_skipNextDispatch = false;
 static thread_local bool t_halfDispatchX = false;
+static thread_local bool t_halfDispatchY = false;
 static thread_local TurboPsoTable t_activeTurbo = {};
 static thread_local TurboPsoTable t_newTurbo = {};
 
@@ -303,24 +319,26 @@ static bool parseCacheMemory(const uint8_t* data, size_t len, const char* source
     size_t loaded = 0;
     g_needsAmdExt = false;
     g_hasTurboOdd = false;
+    g_hasLite = false;
     for (uint32_t i = 0; i < fh.entryCount; ++i) {
         const auto& e = entries[i];
         if (e.optSize == 0 || e.optSize > 16u * 1024u * 1024u) continue;
         if (static_cast<size_t>(e.optOffset) + static_cast<size_t>(e.optSize) > len) continue;
         if (e.flags & fsr4opt::FLAG_NEEDS_AMD_EXT_UAV) g_needsAmdExt = true;
-        uint32_t oddVar = (e.flags & fsr4opt::FLAG_TURBO_ODD_VARIANT) ? 1u : 0u;
-        if (oddVar) g_hasTurboOdd = true;
+        uint32_t variant = 0u;
+        if (e.flags & fsr4opt::FLAG_LITE_VARIANT) { variant = 2u; g_hasLite = true; g_hasTurboOdd = true; }
+        else if (e.flags & fsr4opt::FLAG_TURBO_ODD_VARIANT) { variant = 1u; g_hasTurboOdd = true; }
         CachedShader cs;
         cs.bytecode.assign(data + e.optOffset, data + e.optOffset + e.optSize);
         cs.flags = e.flags;
         cs.name.assign(e.name, strnlen(e.name, sizeof(e.name)));
         uint32_t isModelA = (e.flags & fsr4opt::FLAG_MODEL_A) ? 1u : 0u;
-        g_shaderCache[{ e.stockHash, e.stockSize, isModelA, oddVar }] = std::move(cs);
+        g_shaderCache[{ e.stockHash, e.stockSize, isModelA, variant }] = std::move(cs);
         ++loaded;
     }
     logMsg("[FSR4-OPT] Loaded %zu optimized shaders from %s (backend=%s, modes=%s).\n",
         loaded, sourceLabel, g_needsAmdExt ? "RDNA3(WMMA+DP4A)" : "Unified-DP4A+FP16(RDNA2/3)",
-        g_hasTurboOdd ? "FSR4+/FSR4-(HalfWidth12P)" : "FSR4+");
+        g_hasLite ? "FSR4+/FSR4-(HW12P)/FSR4-Lite(QTR12P)" : (g_hasTurboOdd ? "FSR4+/FSR4-(HW12P)" : "FSR4+"));
     return loaded > 0;
 }
 
@@ -527,8 +545,14 @@ static bool ensureInit() {
     if (g_hasTurboOdd) {
         wchar_t val[32] = {};
         GetPrivateProfileStringW(L"NoExcuseSR", L"Mode", L"FSR4+", val, 32, g_srIniPath.c_str());
-        bool wantTurbo = (_wcsicmp(val, L"FSR4-") == 0 || _wcsicmp(val, L"Turbo") == 0 || _wcsicmp(val, L"1") == 0);
-        g_srMode.store(wantTurbo ? 1 : 0, std::memory_order_release);
+        int parsedMode = 0;
+        if (g_hasLite && (_wcsicmp(val, L"FSR4- Lite") == 0 || _wcsicmp(val, L"FSR4-Lite") == 0 ||
+                          _wcsicmp(val, L"FSR4Lite") == 0 || _wcsicmp(val, L"Lite") == 0 || _wcsicmp(val, L"2") == 0)) {
+            parsedMode = 2;
+        } else if (_wcsicmp(val, L"FSR4-") == 0 || _wcsicmp(val, L"Turbo") == 0 || _wcsicmp(val, L"1") == 0) {
+            parsedMode = 1;
+        }
+        g_srMode.store(parsedMode, std::memory_order_release);
     } else {
         g_srMode.store(0, std::memory_order_release);
     }
@@ -563,11 +587,11 @@ static bool ensureInit() {
         if (sh < 0) snprintf(shBuf, sizeof(shBuf), "Auto");
         else if (sh == 0) snprintf(shBuf, sizeof(shBuf), "Off");
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.1.3 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
+        int actMode = g_srMode.load(std::memory_order_relaxed);
+        const char* actName = (actMode == 2) ? "FSR4- Lite (QTR-12P)" : (actMode == 1 ? "FSR4- (HW-12P)" : "FSR4+ (Exact Hybrid)");
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.0 initialized (layout=%s, core=%ls, activeMode=%s, RCAS=%s).\n",
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
-            coreSource.c_str(),
-            (g_srMode.load(std::memory_order_relaxed) == 1) ? "FSR4- (Half-Width 12P)" : "FSR4+ (Exact Hybrid)",
-            shBuf);
+            coreSource.c_str(), actName, shBuf);
     }
     return true;
 }
@@ -619,17 +643,25 @@ static void saveSrModeIni(int mode) {
     }
     if (p.empty()) return;
     auto* arg = new SaveArg{ std::move(p), mode };
+    auto modeToStr = [](int m) -> const wchar_t* {
+        if (m == 2) return L"FSR4- Lite";
+        if (m == 1) return L"FSR4-";
+        return L"FSR4+";
+    };
+    (void)modeToStr;
     HANDLE ht = CreateThread(nullptr, 0, [](LPVOID lp) -> DWORD {
         auto* a = static_cast<SaveArg*>(lp);
         std::lock_guard<std::mutex> lk(g_iniMtx);
-        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", (a->mode == 1) ? L"FSR4-" : L"FSR4+", a->path.c_str());
+        const wchar_t* s = (a->mode == 2) ? L"FSR4- Lite" : (a->mode == 1 ? L"FSR4-" : L"FSR4+");
+        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", s, a->path.c_str());
         delete a;
         return 0;
     }, arg, 0, nullptr);
     if (ht) CloseHandle(ht);
     else {
         std::lock_guard<std::mutex> lk(g_iniMtx);
-        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", (arg->mode == 1) ? L"FSR4-" : L"FSR4+", arg->path.c_str());
+        const wchar_t* s = (arg->mode == 2) ? L"FSR4- Lite" : (arg->mode == 1 ? L"FSR4-" : L"FSR4+");
+        WritePrivateProfileStringW(L"NoExcuseSR", L"Mode", s, arg->path.c_str());
         delete arg;
     }
 }
@@ -819,21 +851,40 @@ static HRESULT STDMETHODCALLTYPE hkCreateComputePSO(
                     auto* psoPtr = reinterpret_cast<ID3D12PipelineState*>(*pp);
                     if (it->second.flags & fsr4opt::FLAG_TURBO_SKIP_ODD) {
                         t_newTurbo.addSkip(psoPtr);
-                        if (t_oddFrameActive) t_activeTurbo.addSkip(psoPtr);
+                        if (t_activeSrMode >= 1) t_activeTurbo.addSkip(psoPtr);
                     } else {
                         ShaderKey oddKey{ key.hash, key.size, key.modelA, 1u };
+                        ShaderKey liteKey{ key.hash, key.size, key.modelA, 2u };
                         auto oit = g_shaderCache.find(oddKey);
+                        auto lit = g_hasLite ? g_shaderCache.find(liteKey) : g_shaderCache.end();
+                        ID3D12PipelineState* oddPso = nullptr;
+                        ID3D12PipelineState* litePso = nullptr;
+                        bool oddHalfX = false, liteHalfX = false, liteHalfY = false;
                         if (oit != g_shaderCache.end()) {
                             D3D12_COMPUTE_PIPELINE_STATE_DESC oddDesc = *desc;
                             oddDesc.CS.pShaderBytecode = oit->second.bytecode.data();
                             oddDesc.CS.BytecodeLength  = oit->second.bytecode.size();
-                            ID3D12PipelineState* oddPso = nullptr;
                             if (SUCCEEDED(orig(d, &oddDesc, IID_PPV_ARGS(&oddPso))) && oddPso) {
-                                bool halfX = (oit->second.flags & fsr4opt::FLAG_TURBO_HALF_X) != 0;
-                                t_newTurbo.addSwap(psoPtr, oddPso, halfX);
-                                if (t_oddFrameActive && t_activeTurbo.nSwaps < TurboPsoTable::MAX_SWAPS) {
-                                    t_activeTurbo.swaps[t_activeTurbo.nSwaps++] = { psoPtr, oddPso, halfX };
-                                }
+                                oddHalfX = (oit->second.flags & fsr4opt::FLAG_TURBO_HALF_X) != 0;
+                            }
+                        }
+                        if (lit != g_shaderCache.end()) {
+                            D3D12_COMPUTE_PIPELINE_STATE_DESC liteDesc = *desc;
+                            liteDesc.CS.pShaderBytecode = lit->second.bytecode.data();
+                            liteDesc.CS.BytecodeLength  = lit->second.bytecode.size();
+                            if (SUCCEEDED(orig(d, &liteDesc, IID_PPV_ARGS(&litePso))) && litePso) {
+                                liteHalfX = (lit->second.flags & fsr4opt::FLAG_TURBO_HALF_X) != 0;
+                                liteHalfY = (lit->second.flags & fsr4opt::FLAG_TURBO_HALF_Y) != 0;
+                            }
+                        } else if (g_hasLite && oddPso && oit != g_shaderCache.end()) {
+                            litePso = oddPso;
+                            liteHalfX = oddHalfX;
+                            liteHalfY = (oit->second.flags & fsr4opt::FLAG_TURBO_HALF_Y) != 0;
+                        }
+                        if (oddPso || litePso) {
+                            t_newTurbo.addSwap(psoPtr, oddPso, oddHalfX, litePso, liteHalfX, liteHalfY);
+                            if (t_activeSrMode >= 1 && t_activeTurbo.nSwaps < TurboPsoTable::MAX_SWAPS) {
+                                t_activeTurbo.swaps[t_activeTurbo.nSwaps++] = { psoPtr, oddPso, litePso, oddHalfX, liteHalfX, liteHalfY };
                             }
                         }
                     }
@@ -855,7 +906,7 @@ static HRESULT STDMETHODCALLTYPE hkCreateComputePSO(
                 if (SUCCEEDED(hr) && pp && *pp) {
                     auto* psoPtr = reinterpret_cast<ID3D12PipelineState*>(*pp);
                     t_newTurbo.addSkip(psoPtr);
-                    if (t_oddFrameActive) t_activeTurbo.addSkip(psoPtr);
+                    if (t_activeSrMode >= 1) t_activeTurbo.addSkip(psoPtr);
                 }
                 return hr;
             }
@@ -917,7 +968,7 @@ static HRESULT STDMETHODCALLTYPE hkCreatePSO2(
             if (SUCCEEDED(hr) && pp && *pp) {
                 auto* psoPtr = reinterpret_cast<ID3D12PipelineState*>(*pp);
                 t_newTurbo.addSkip(psoPtr);
-                if (t_oddFrameActive) t_activeTurbo.addSkip(psoPtr);
+                if (t_activeSrMode >= 1) t_activeTurbo.addSkip(psoPtr);
             }
             return hr;
         }
@@ -930,21 +981,39 @@ static HRESULT STDMETHODCALLTYPE hkCreatePSO2(
                     auto* psoPtr = reinterpret_cast<ID3D12PipelineState*>(*pp);
                     if (matched->flags & fsr4opt::FLAG_TURBO_SKIP_ODD) {
                         t_newTurbo.addSkip(psoPtr);
-                        if (t_oddFrameActive) t_activeTurbo.addSkip(psoPtr);
+                        if (t_activeSrMode >= 1) t_activeTurbo.addSkip(psoPtr);
                     } else {
                         ShaderKey oddKey{ matchedKey.hash, matchedKey.size, matchedKey.modelA, 1u };
+                        ShaderKey liteKey{ matchedKey.hash, matchedKey.size, matchedKey.modelA, 2u };
                         auto oit = g_shaderCache.find(oddKey);
+                        auto lit = g_hasLite ? g_shaderCache.find(liteKey) : g_shaderCache.end();
+                        ID3D12PipelineState* oddPso = nullptr;
+                        ID3D12PipelineState* litePso = nullptr;
+                        bool oddHalfX = false, liteHalfX = false, liteHalfY = false;
+                        auto* mutBc = reinterpret_cast<D3D12_SHADER_BYTECODE*>(copy.data() + csOff);
                         if (oit != g_shaderCache.end()) {
-                            auto* oddBc = reinterpret_cast<D3D12_SHADER_BYTECODE*>(copy.data() + csOff);
-                            oddBc->pShaderBytecode = oit->second.bytecode.data();
-                            oddBc->BytecodeLength  = oit->second.bytecode.size();
-                            ID3D12PipelineState* oddPso = nullptr;
+                            mutBc->pShaderBytecode = oit->second.bytecode.data();
+                            mutBc->BytecodeLength  = oit->second.bytecode.size();
                             if (SUCCEEDED(orig(d, &nd, IID_PPV_ARGS(&oddPso))) && oddPso) {
-                                bool halfX = (oit->second.flags & fsr4opt::FLAG_TURBO_HALF_X) != 0;
-                                t_newTurbo.addSwap(psoPtr, oddPso, halfX);
-                                if (t_oddFrameActive && t_activeTurbo.nSwaps < TurboPsoTable::MAX_SWAPS) {
-                                    t_activeTurbo.swaps[t_activeTurbo.nSwaps++] = { psoPtr, oddPso, halfX };
-                                }
+                                oddHalfX = (oit->second.flags & fsr4opt::FLAG_TURBO_HALF_X) != 0;
+                            }
+                        }
+                        if (lit != g_shaderCache.end()) {
+                            mutBc->pShaderBytecode = lit->second.bytecode.data();
+                            mutBc->BytecodeLength  = lit->second.bytecode.size();
+                            if (SUCCEEDED(orig(d, &nd, IID_PPV_ARGS(&litePso))) && litePso) {
+                                liteHalfX = (lit->second.flags & fsr4opt::FLAG_TURBO_HALF_X) != 0;
+                                liteHalfY = (lit->second.flags & fsr4opt::FLAG_TURBO_HALF_Y) != 0;
+                            }
+                        } else if (g_hasLite && oddPso && oit != g_shaderCache.end()) {
+                            litePso = oddPso;
+                            liteHalfX = oddHalfX;
+                            liteHalfY = (oit->second.flags & fsr4opt::FLAG_TURBO_HALF_Y) != 0;
+                        }
+                        if (oddPso || litePso) {
+                            t_newTurbo.addSwap(psoPtr, oddPso, oddHalfX, litePso, liteHalfX, liteHalfY);
+                            if (t_activeSrMode >= 1 && t_activeTurbo.nSwaps < TurboPsoTable::MAX_SWAPS) {
+                                t_activeTurbo.swaps[t_activeTurbo.nSwaps++] = { psoPtr, oddPso, litePso, oddHalfX, liteHalfX, liteHalfY };
                             }
                         }
                     }
@@ -1031,34 +1100,49 @@ static inline PFN_ClSetPSO getOrigClSetPSO(void* clObj) {
 static void STDMETHODCALLTYPE hkClSetPSO(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
     auto orig = getOrigClSetPSO(cl);
     if (!orig) return;
-    if (!t_oddFrameActive) {
+    const int mode = t_activeSrMode;
+    if (mode <= 0) {
         orig(cl, pso);
         return;
     }
     for (uint32_t i = 0; i < t_activeTurbo.nSwaps; ++i) {
-        if (t_activeTurbo.swaps[i].evenPso == pso) {
-            t_skipNextDispatch = false;
-            t_halfDispatchX = t_activeTurbo.swaps[i].halfX;
-            orig(cl, t_activeTurbo.swaps[i].oddPso);
-            return;
+        const auto& sw = t_activeTurbo.swaps[i];
+        if (sw.evenPso == pso) {
+            ID3D12PipelineState* target = (mode == 2 && sw.litePso) ? sw.litePso : sw.oddPso;
+            if (target) {
+                t_skipNextDispatch = false;
+                if (mode == 2 && sw.litePso) {
+                    t_halfDispatchX = sw.liteHalfX;
+                    t_halfDispatchY = sw.liteHalfY;
+                } else {
+                    t_halfDispatchX = sw.oddHalfX;
+                    t_halfDispatchY = false;
+                }
+                orig(cl, target);
+                return;
+            }
+            break;
         }
     }
     for (uint32_t i = 0; i < t_activeTurbo.nSkips; ++i) {
         if (t_activeTurbo.skips[i] == pso) {
             t_skipNextDispatch = true;
             t_halfDispatchX = false;
+            t_halfDispatchY = false;
             return;
         }
     }
     t_skipNextDispatch = false;
     t_halfDispatchX = false;
+    t_halfDispatchY = false;
     orig(cl, pso);
 }
 
 static void STDMETHODCALLTYPE hkClDispatch(ID3D12GraphicsCommandList* cl, UINT x, UINT y, UINT z) {
-    if (t_oddFrameActive) {
+    if (t_activeSrMode >= 1) {
         if (t_skipNextDispatch) return;
         if (t_halfDispatchX) x = (x + 1u) >> 1u;
+        if (t_halfDispatchY) y = (y + 1u) >> 1u;
     }
     auto orig = getOrigClDispatch(cl);
     if (orig) orig(cl, x, y, z);
@@ -1401,9 +1485,10 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     g_lastSrDispatchTick.store(GetTickCount64(), std::memory_order_relaxed);
 
     ContextInfo ci{};
-    bool runOdd = false;
-    const bool turboWanted = g_hasTurboOdd && (g_srMode.load(std::memory_order_acquire) == 1);
-    if (!turboWanted) {
+    int runMode = 0;
+    const int reqMode = g_hasTurboOdd ? g_srMode.load(std::memory_order_acquire) : 0;
+    const int effMode = (reqMode == 2 && !g_hasLite) ? 1 : reqMode;
+    if (effMode <= 0) {
         // Lock-free fast path in FSR4+ (Exact) mode: ZERO mutexes, ZERO CommandList hooks!
         if (context && *context) {
             void* ctxPtr = *context;
@@ -1422,9 +1507,8 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
             auto it = g_ctxInfo.find(*context);
             if (it != g_ctxInfo.end()) {
                 ContextInfo& cref = it->second;
-                // Zero-sawtooth Half-Width Full 12-Pass U-Net FSR4-: runs ALL 12 U-Net passes at W2/2 x H2 EVERY frame!
                 if (!cref.stockOnly && cref.turbo.nSwaps > 0) {
-                    runOdd = true;
+                    runMode = effMode;
                     t_activeTurbo = cref.turbo;
                 }
                 ci.maxUpW = cref.maxUpW; ci.maxUpH = cref.maxUpH;
@@ -1448,13 +1532,15 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     t_forceStock = ci.stockOnly;
     t_useModelA = useA;
     t_newTurbo = {};
-    t_oddFrameActive = runOdd;
+    t_activeSrMode = runMode;
     t_skipNextDispatch = false;
     t_halfDispatchX = false;
+    t_halfDispatchY = false;
     ffxReturnCode_t rc = g_origDispatch(context, effectiveDispatchDesc);
-    t_oddFrameActive = false;
+    t_activeSrMode = 0;
     t_skipNextDispatch = false;
     t_halfDispatchX = false;
+    t_halfDispatchY = false;
     int patched = t_patchedCount;
     int missed = t_missedCount;
     TurboPsoTable lazyTurbo = t_newTurbo;
@@ -1473,10 +1559,11 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
         }
     }
     if (rc == 0 && (patched > 0 || missed > 0)) {
-        const bool isMinus = g_hasTurboOdd && (g_srMode.load(std::memory_order_acquire) == 1);
+        const int mNow = g_hasTurboOdd ? g_srMode.load(std::memory_order_acquire) : 0;
+        const char* mLbl = (mNow == 2 && g_hasLite) ? "FSR4- Lite" : (mNow >= 1 ? "FSR4-" : "FSR4+");
         logMsg("[FSR4-OPT] ffxDispatch lazy-init: patched %d optimized shaders (backend=%s, model=%s, activeMode=%s, swaps=%u, skips=%u, %d missed).\n",
             patched, g_needsAmdExt ? "WMMA+DP4A" : "Unified-DP4A+FP16", useA ? "A-3x" : "B",
-            isMinus ? "FSR4-" : "FSR4+", lazyTurbo.nSwaps, lazyTurbo.nSkips, missed);
+            mLbl, lazyTurbo.nSwaps, lazyTurbo.nSkips, missed);
     }
     if (rc == 0) {
         sr_ov::StandaloneOverlay::instance().onDispatchTick();
@@ -1506,21 +1593,28 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) {
 // Interop C API for live in-game Exact <-> Turbo toggling (used by both NoExcuse-FG unified menu & standalone SR overlay)
 int NoExcuseSR_HasTurbo() {
     ensureInit();
-    return g_hasTurboOdd ? 1 : 0;
+    return g_hasLite ? 2 : (g_hasTurboOdd ? 1 : 0);
 }
 
 int NoExcuseSR_GetMode() {
     ensureInit();
-    return g_hasTurboOdd ? g_srMode.load(std::memory_order_acquire) : 0;
+    if (!g_hasTurboOdd) return 0;
+    int m = g_srMode.load(std::memory_order_acquire);
+    if (m == 2 && !g_hasLite) m = 1;
+    return m;
 }
 
 int NoExcuseSR_SetMode(int mode) {
     ensureInit();
-    int eff = (g_hasTurboOdd && mode != 0) ? 1 : 0;
+    int maxM = g_hasLite ? 2 : (g_hasTurboOdd ? 1 : 0);
+    int eff = (mode < 0) ? 0 : (mode > maxM ? maxM : mode);
     int prev = g_srMode.exchange(eff, std::memory_order_acq_rel);
     if (prev != eff) {
         saveSrModeIni(eff);
-        logMsg("[FSR4-OPT] Live mode switched to %s.\n", eff ? "FSR4- (Half-Width Full 12P U-Net)" : "FSR4+ (RDNA4 FP8)");
+        const char* lbl = (eff == 2) ? "FSR4- Lite (Quarter 2x2 Full 12P U-Net)"
+                        : (eff == 1) ? "FSR4- (Half-Width Full 12P U-Net)"
+                                     : "FSR4+ (RDNA4 FP8)";
+        logMsg("[FSR4-OPT] Live mode switched to %s.\n", lbl);
     }
     return eff;
 }
@@ -1609,18 +1703,23 @@ int NoExcuseSR_MenuGetRow(int index, int hoverSub, NoExcuseMenuRowV1* outRow) {
     const int rcasIdx = g_hasTurboOdd ? 1 : 0;
     if (g_hasTurboOdd && index == 0) {
         const int curMode = NoExcuseSR_GetMode();
-        const int showSr  = (hoverSub == 0 || hoverSub == 1) ? hoverSub : curMode;
+        const int optCnt  = g_hasLite ? 3 : 2;
+        const int showSr  = (hoverSub >= 0 && hoverSub < optCnt) ? hoverSub : curMode;
         outRow->kind = NE_MENU_KIND_SEGMENTS;
         snprintf(outRow->label, sizeof(outRow->label), "SR Mode");
-        outRow->optCount = 2;
+        outRow->optCount = optCnt;
         outRow->activeOpt = curMode;
         snprintf(outRow->optLabels[0], sizeof(outRow->optLabels[0]), "FSR4+");
         snprintf(outRow->optLabels[1], sizeof(outRow->optLabels[1]), "FSR4-");
-        outRow->accent = (showSr == 1) ? NE_MENU_ACCENT_CYAN : NE_MENU_ACCENT_PINK;
+        if (g_hasLite) snprintf(outRow->optLabels[2], sizeof(outRow->optLabels[2]), "FSR4- Lite");
+        outRow->accent = (showSr == 2) ? NE_MENU_ACCENT_GOLD : ((showSr == 1) ? NE_MENU_ACCENT_CYAN : NE_MENU_ACCENT_PINK);
         outRow->showToastOnChange = 1;
-        if (showSr == 1) {
+        if (showSr == 2) {
             snprintf(outRow->tooltip, sizeof(outRow->tooltip),
-                     "FSR4-: Better Performance (-32%% to -41%% GPU time, flat frametime)");
+                     "FSR4- Lite: Max Performance (Quarter 2x2 12P U-Net, flat frametime)");
+        } else if (showSr == 1) {
+            snprintf(outRow->tooltip, sizeof(outRow->tooltip),
+                     "FSR4-: Better Performance (Half-Width 12P U-Net, flat frametime)");
         } else {
             snprintf(outRow->tooltip, sizeof(outRow->tooltip),
                      "FSR4+: Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)");
@@ -1667,20 +1766,22 @@ int NoExcuseSR_MenuAction(int index, int action, int param) {
     ensureInit();
     const int rcasIdx = g_hasTurboOdd ? 1 : 0;
     if (g_hasTurboOdd && index == 0) {
+        const int optCnt = g_hasLite ? 3 : 2;
         int cur = NoExcuseSR_GetMode();
         int next = cur;
         switch (action) {
             case NE_MENU_ACT_LEFT:
+                next = (cur + optCnt - 1) % optCnt;
+                break;
             case NE_MENU_ACT_RIGHT:
             case NE_MENU_ACT_ENTER:
-                next = cur ? 0 : 1;
+                next = (cur + 1) % optCnt;
                 break;
             case NE_MENU_ACT_SELECT_OPT:
-                if (param == 0 || param == 1) next = param;
+                if (param >= 0 && param < optCnt) next = param;
                 break;
             case NE_MENU_ACT_DIGIT:
-                if (param == 1) next = 0;
-                else if (param == 2) next = 1;
+                if (param >= 1 && param <= optCnt) next = param - 1;
                 break;
             default:
                 break;

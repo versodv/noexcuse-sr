@@ -133,6 +133,7 @@ class Canvas {
 public:
     Rect pillExact{};
     Rect pillTurbo{};
+    Rect pillLite{};
     Rect rcasDec{};
     Rect rcasVal{};
     Rect rcasInc{};
@@ -164,14 +165,21 @@ public:
     }
 
     void render(bool menuOpen, int srMode, int rcasValPct, int gameRcasPct, int selectedRow,
-                int hoverCtrl, bool hasTurbo, int& outW, int& outH) {
+                int hoverCtrl, int turboCaps, int& outW, int& outH) {
+        const bool hasTurbo = (turboCaps >= 1);
+        const bool hasLite  = (turboCaps >= 2);
+        auto srName = [](int m) -> const char* {
+            if (m == 2) return "FSR4- Lite";
+            if (m == 1) return "FSR4-";
+            return "FSR4+";
+        };
         ensureFonts();
         if (!menuOpen) {
             outW = OV_TOAST_W; outH = OV_TOAST_H;
             begin(outW, outH);
             Color bgTop = Color::rgb(18, 10, 32), bgBot = Color::rgb(28, 12, 42);
             Color pink = Color::rgb(255, 68, 166), cyan = Color::rgb(42, 226, 255), gold = Color::rgb(255, 174, 72);
-            Color acc = (srMode == 1) ? cyan : pink;
+            Color acc = (srMode == 2) ? gold : ((srMode == 1) ? cyan : pink);
             fillRound(2, 2, (float)outW - 2, (float)outH - 2, 11.0f, bgTop, bgBot, 0.94f);
             strokeRound(2, 2, (float)outW - 2, (float)outH - 2, 11.0f, 1.4f, acc, Color::lerp(acc, gold, 0.35f), 0.94f);
             fillRound(12, 15, 20, 23, 4.0f, acc, acc, 1.0f);
@@ -180,7 +188,7 @@ public:
             else if (rcasValPct == 0) snprintf(shShort, sizeof(shShort), "Off");
             else snprintf(shShort, sizeof(shShort), "%d%%", rcasValPct);
             char txt[80];
-            snprintf(txt, sizeof(txt), "NoExcuse-SR: %s | RCAS: %s", (srMode == 1) ? "FSR4-" : "FSR4+", shShort);
+            snprintf(txt, sizeof(txt), "NoExcuse-SR: %s | RCAS: %s", srName(srMode), shShort);
             drawText(m_fBold, 28, 12, txt, Color::rgb(255, 248, 254), 1.0f);
             finalizeBgra();
             return;
@@ -214,10 +222,11 @@ public:
         drawText(m_fSmall, tx, 18, "SR", cyan, 0.98f);
 
         char badgeTxt[32];
-        snprintf(badgeTxt, sizeof(badgeTxt), "%s", (srMode == 1) ? "FSR4-" : "FSR4+");
+        snprintf(badgeTxt, sizeof(badgeTxt), "%s", srName(srMode));
+        Color badgeAcc = (srMode == 2) ? gold : ((srMode == 1) ? cyan : pink);
         int fw = m_fSmall.measure(badgeTxt) + 20;
         fillRound(x1 - 12 - fw, y0 + 8, x1 - 12, y0 + 30, 11.0f, pillBg, pillBg.mul(0.88f), 0.95f);
-        strokeRound(x1 - 12 - fw, y0 + 8, x1 - 12, y0 + 30, 11.0f, 1.0f, Color::lerp(pillRim, (srMode == 1) ? cyan : pink, 0.65f), pillRim, 0.90f);
+        strokeRound(x1 - 12 - fw, y0 + 8, x1 - 12, y0 + 30, 11.0f, 1.0f, Color::lerp(pillRim, badgeAcc, 0.65f), pillRim, 0.90f);
         drawText(m_fSmall, (int)(x1 - 12 - fw) + 10, (int)y0 + 11, badgeTxt, txtMain, 1.0f);
 
         // Row 0: SR Mode
@@ -227,12 +236,9 @@ public:
             fillRound(12.0f, (float)(ry + 5), 15.0f, (float)(ry + rowH - 5), 1.5f, pink, cyan, 0.95f);
         }
         drawText(m_fSmall, 20, ry + 9, "SR Mode", (selectedRow == 0) ? txtMain : txtMuted, 1.0f);
-        const int segX = 96, segW = 290, halfW = (segW - 6) / 2;
+        const int segX = 96, segW = 290;
         fillRound((float)segX, (float)ry, (float)(segX + segW), (float)(ry + rowH), 9.0f, trackBg, trackBg, 0.94f);
         strokeRound((float)segX, (float)ry, (float)(segX + segW), (float)(ry + rowH), 9.0f, 1.0f, pillRim, pillRim, 0.55f);
-
-        pillExact = {segX + 3, ry + 3, segX + 3 + halfW, ry + rowH - 3};
-        pillTurbo = {segX + 3 + halfW + 2, ry + 3, segX + segW - 3, ry + rowH - 3};
 
         auto drawPill = [&](const Rect& r, const char* lbl, bool active, bool hovered, Color col, bool enabled) {
             if (active) {
@@ -247,8 +253,22 @@ public:
             int lw = m_fBold.measure(lbl);
             drawText(m_fBold, (r.x0 + r.x1 - lw) / 2, r.y0 + 5, lbl, (active || hovered) ? txtMain : (enabled ? txtMuted : txtDim), enabled ? 1.0f : 0.6f);
         };
-        drawPill(pillExact, "FSR4+", srMode == 0, hoverCtrl == 0, pink, true);
-        drawPill(pillTurbo, hasTurbo ? "FSR4-" : "FSR4- (N/A)", srMode == 1, hoverCtrl == 1, cyan, hasTurbo);
+        if (hasLite) {
+            const int w0 = 86, w1 = 86;
+            pillExact = { segX + 3, ry + 3, segX + 3 + w0, ry + rowH - 3 };
+            pillTurbo = { segX + 5 + w0, ry + 3, segX + 5 + w0 + w1, ry + rowH - 3 };
+            pillLite  = { segX + 7 + w0 + w1, ry + 3, segX + segW - 3, ry + rowH - 3 };
+            drawPill(pillExact, "FSR4+",      srMode == 0, hoverCtrl == 0, pink, true);
+            drawPill(pillTurbo, "FSR4-",      srMode == 1, hoverCtrl == 1, cyan, true);
+            drawPill(pillLite,  "FSR4- Lite", srMode == 2, hoverCtrl == 6, gold, true);
+        } else {
+            const int halfW = (segW - 6) / 2;
+            pillExact = { segX + 3, ry + 3, segX + 3 + halfW, ry + rowH - 3 };
+            pillTurbo = { segX + 3 + halfW + 2, ry + 3, segX + segW - 3, ry + rowH - 3 };
+            pillLite  = { -1, -1, -1, -1 };
+            drawPill(pillExact, "FSR4+", srMode == 0, hoverCtrl == 0, pink, true);
+            drawPill(pillTurbo, hasTurbo ? "FSR4-" : "FSR4- (N/A)", srMode == 1, hoverCtrl == 1, cyan, hasTurbo);
+        }
 
         // Row 1: RCAS Sharpness
         const int ry2 = 96;
@@ -297,11 +317,13 @@ public:
                 snprintf(rDesc, sizeof(rDesc), "Pre-HUD FSR RCAS sharpening (Game sends: %d%%)", gameRcasPct);
             drawText(m_fSmall, 20, 141, rDesc, gold, 0.98f);
         } else {
-            int showIdx = (hoverCtrl == 0 || hoverCtrl == 1) ? hoverCtrl : srMode;
-            const char* desc = (showIdx == 1)
-                ? "Better Performance (-32% to -41% GPU time, flat frametime)"
+            int showIdx = (hoverCtrl == 0 || hoverCtrl == 1) ? hoverCtrl : ((hoverCtrl == 6) ? 2 : srMode);
+            const char* desc = (showIdx == 2)
+                ? "Max Performance (Quarter 2x2 12P U-Net, flat frametime)"
+                : (showIdx == 1)
+                ? "Better Performance (Half-Width 12P U-Net, flat frametime)"
                 : "Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)";
-            drawText(m_fSmall, 20, 141, desc, (showIdx == 1) ? cyan : pink, 0.98f);
+            drawText(m_fSmall, 20, 141, desc, (showIdx == 2) ? gold : ((showIdx == 1) ? cyan : pink), 0.98f);
         }
 
         fillRound(x0 + 16, 165, x1 - 16, 166, 0.5f, pillRim, pillRim, 0.35f);
@@ -587,7 +609,10 @@ private:
             }
             if (!gm || !sm || !ht) { Sleep(50); continue; }
 
-            bool hasTurbo = (ht() != 0);
+            int turboCaps = ht();
+            bool hasTurbo = (turboCaps >= 1);
+            bool hasLite  = (turboCaps >= 2);
+            int optCnt = hasLite ? 3 : (hasTurbo ? 2 : 1);
             int curMode = gm();
             int curSharp = gsh ? gsh() : -1;
             int gameSharp = ggsh ? ggsh() : -1;
@@ -616,7 +641,7 @@ private:
 
                 if (selectedRow == 0) {
                     if (hasTurbo && (kLeft || kRight || kEnter)) {
-                        int target = kLeft ? 0 : (kRight ? 1 : (curMode ? 0 : 1));
+                        int target = kLeft ? ((curMode + optCnt - 1) % optCnt) : ((curMode + 1) % optCnt);
                         curMode = sm(target);
                         toastUntil = now + 2400ULL;
                     } else if (k1) {
@@ -646,15 +671,17 @@ private:
                     int ry = pt.y - winY;
                     if (canvas.pillExact.hit(rx, ry)) hoverCtrl = 0;
                     else if (hasTurbo && canvas.pillTurbo.hit(rx, ry)) hoverCtrl = 1;
+                    else if (hasLite  && canvas.pillLite.hit(rx, ry))  hoverCtrl = 6;
                     else if (ssh && canvas.rcasDec.hit(rx, ry)) hoverCtrl = 2;
                     else if (ssh && canvas.rcasInc.hit(rx, ry)) hoverCtrl = 3;
                     else if (ssh && canvas.rcasAuto.hit(rx, ry)) hoverCtrl = 4;
                     else if (ssh && canvas.rcasVal.hit(rx, ry)) hoverCtrl = 5;
 
                     if (lClick && hoverCtrl != -1) {
-                        if (hoverCtrl == 0 || hoverCtrl == 1) {
+                        if (hoverCtrl == 0 || hoverCtrl == 1 || hoverCtrl == 6) {
+                            int target = (hoverCtrl == 6) ? 2 : hoverCtrl;
                             selectedRow = 0;
-                            if (curMode != hoverCtrl) { curMode = sm(hoverCtrl); toastUntil = now + 2400ULL; }
+                            if (curMode != target) { curMode = sm(target); toastUntil = now + 2400ULL; }
                         } else if (ssh) {
                             selectedRow = 1;
                             if (hoverCtrl == 2) { curSharp = ssh(Canvas::stepSharpness(curSharp, -1)); toastUntil = now + 2400ULL; }
@@ -677,7 +704,7 @@ private:
                               (gameSharp != lastDrawnGameSharp) || (selectedRow != lastDrawnRow) ||
                               (hoverCtrl != lastDrawnHover) || (menuOpen != lastDrawnMenu) || (cachedW == 0);
             if (needRedraw) {
-                canvas.render(menuOpen, curMode, curSharp, gameSharp, selectedRow, hoverCtrl, hasTurbo, cachedW, cachedH);
+                canvas.render(menuOpen, curMode, curSharp, gameSharp, selectedRow, hoverCtrl, turboCaps, cachedW, cachedH);
                 lastDrawnMode = curMode;
                 lastDrawnSharp = curSharp;
                 lastDrawnGameSharp = gameSharp;

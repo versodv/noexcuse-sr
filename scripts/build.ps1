@@ -34,7 +34,7 @@ $verObj = Join-Path $buildDir "version_res.o"
 windres src\version.rc -O coff -o $verObj
 CheckExit "Compile version.rc"
 
-Write-Host "=== [3/4] Building universal proxy amd_fidelityfx_upscaler_dx12.dll (Modular + Monolithic, FSR4+/FSR4-) ==="
+Write-Host "=== [3/4] Building universal proxy amd_fidelityfx_upscaler_dx12.dll (Modular + Monolithic, FSR4+/FSR4-/FSR4- Lite) ==="
 g++ -std=c++17 -O2 -s -shared -static -static-libgcc -static-libstdc++ `
     -Ithird_party\ffx_sdk -Isrc `
     src\proxy_dll.cpp src\proxy_dll.def $verObj `
@@ -68,7 +68,7 @@ if ($objdumpCmd) {
 
 if ($OfficialDll -ne "") {
     if (!(Test-Path $OfficialDll)) { throw "Official DLL not found: $OfficialDll" }
-    Write-Host "`n=== Running local 384-shader NoExcuse-SR transpiler (FSR4+ & Half-Width 12P FSR4-) ==="
+    Write-Host "`n=== Running local parallel NoExcuse-SR transpiler (FSR4+ / FSR4- / FSR4- Lite) ==="
     $argsList = @($OfficialDll, "$distDir\fsr412_rdna3_opt.bin", "--turbo", "--shaders", "$distDir\shaders")
     if ($DxcPath -ne "") { $argsList += @("--dxc", $DxcPath) }
     & "$distDir\fsr412_transpiler.exe" @argsList
