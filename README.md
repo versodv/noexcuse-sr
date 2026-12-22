@@ -120,6 +120,12 @@ No real-game verification logs are stored in this repository yet. Community repo
 
 ---
 
+## Supported Games & Requirements
+
+- **DirectX 12 + Native FSR 3.1+ Upscaler (FidelityFX API):** Standalone mode requires a **DX12** game shipping AMD's FidelityFX DX12 API (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_dx12.dll`, or `amd_fidelityfx_loader_dx12.dll`).
+- **Enable FSR Upscaling In-Game:** Turn on **FSR** in the game's graphics settings so the FidelityFX DX12 upscaler pipeline is active.
+- **DLSS-Only / Legacy FSR 3.0 Games:** Games without native FSR 3.1+ support require **DX12** and **OptiScaler** (NoExcuse-SR integrates natively as an OptiScaler v10+ plugin tab).
+
 ## Quick Install (From GitHub Releases)
 
 1. Download `noexcuse-sr-v2.2.2-release.zip` from [Releases](https://github.com/versodv/noexcuse-sr/releases/latest) and extract it.
