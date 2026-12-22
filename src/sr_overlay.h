@@ -50,7 +50,11 @@ enum OverlayTheme : int {
     THEME_COMPACT  = 4,
     THEME_VICE     = 5,
     THEME_CRIMSON  = 6,
-    THEME_LIGHT    = 7
+    THEME_LIGHT    = 7,
+    THEME_AURORA   = 8,
+    THEME_EMERALD  = 9,
+    THEME_AMBER    = 10,
+    THEME_SAKURA   = 11
 };
 
 struct ThemePalette {
@@ -81,6 +85,10 @@ static inline int parseSyncedThemeName(const wchar_t* raw, int defVal = THEME_VI
     if (wcscmp(buf, L"5") == 0 || wcscmp(buf, L"vice") == 0 || wcscmp(buf, L"gta6") == 0 || wcscmp(buf, L"gta") == 0 || wcscmp(buf, L"leonida") == 0 || wcscmp(buf, L"sunset") == 0 || wcscmp(buf, L"neon") == 0) return THEME_VICE;
     if (wcscmp(buf, L"6") == 0 || wcscmp(buf, L"crimson") == 0 || wcscmp(buf, L"ruby") == 0 || wcscmp(buf, L"red") == 0) return THEME_CRIMSON;
     if (wcscmp(buf, L"7") == 0 || wcscmp(buf, L"light") == 0 || wcscmp(buf, L"day") == 0 || wcscmp(buf, L"bright") == 0 || wcscmp(buf, L"paper") == 0) return THEME_LIGHT;
+    if (wcscmp(buf, L"8") == 0 || wcscmp(buf, L"aurora") == 0) return THEME_AURORA;
+    if (wcscmp(buf, L"9") == 0 || wcscmp(buf, L"emerald") == 0 || wcscmp(buf, L"matrix") == 0) return THEME_EMERALD;
+    if (wcscmp(buf, L"10") == 0 || wcscmp(buf, L"amber") == 0 || wcscmp(buf, L"studio") == 0) return THEME_AMBER;
+    if (wcscmp(buf, L"11") == 0 || wcscmp(buf, L"sakura") == 0 || wcscmp(buf, L"dusk") == 0) return THEME_SAKURA;
     return defVal;
 }
 
@@ -166,6 +174,42 @@ static inline ThemePalette getThemePalette(int themeId) {
             p.accPrimary = Color::rgb(244, 114, 182); p.accSecondary = Color::rgb(56, 189, 248); p.accTertiary = Color::rgb(251, 191, 36);
             p.txtMain = Color::rgb(244, 248, 255); p.txtMuted = Color::rgb(168, 184, 208); p.txtDim = Color::rgb(130, 146, 170);
             p.bgAlpha = 0.93f; p.cardRad = 14.0f;
+            break;
+        case THEME_AURORA:
+            p.bgTop = Color::rgb(9, 13, 24);    p.bgBot = Color::rgb(13, 20, 38);
+            p.hdrTop = Color::rgb(18, 28, 52);  p.hdrBot = Color::rgb(12, 18, 34);
+            p.trackBg = Color::rgb(8, 12, 22);
+            p.pillBg = Color::rgb(24, 36, 62);  p.pillRim = Color::rgb(92, 128, 200);
+            p.accPrimary = Color::rgb(124, 92, 255); p.accSecondary = Color::rgb(52, 226, 255); p.accTertiary = Color::rgb(244, 114, 182);
+            p.txtMain = Color::rgb(242, 248, 255); p.txtMuted = Color::rgb(154, 182, 214); p.txtDim = Color::rgb(114, 142, 178);
+            p.bgAlpha = 0.94f; p.cardRad = 14.0f;
+            break;
+        case THEME_EMERALD:
+            p.bgTop = Color::rgb(7, 15, 13);    p.bgBot = Color::rgb(11, 24, 20);
+            p.hdrTop = Color::rgb(16, 36, 30);  p.hdrBot = Color::rgb(10, 22, 18);
+            p.trackBg = Color::rgb(6, 12, 10);
+            p.pillBg = Color::rgb(20, 42, 35);  p.pillRim = Color::rgb(56, 138, 110);
+            p.accPrimary = Color::rgb(52, 211, 153); p.accSecondary = Color::rgb(56, 189, 248); p.accTertiary = Color::rgb(251, 191, 36);
+            p.txtMain = Color::rgb(240, 255, 248); p.txtMuted = Color::rgb(142, 196, 176); p.txtDim = Color::rgb(104, 152, 134);
+            p.bgAlpha = 0.94f; p.cardRad = 13.0f;
+            break;
+        case THEME_AMBER:
+            p.bgTop = Color::rgb(18, 14, 10);   p.bgBot = Color::rgb(29, 22, 15);
+            p.hdrTop = Color::rgb(44, 32, 20);  p.hdrBot = Color::rgb(24, 18, 12);
+            p.trackBg = Color::rgb(14, 11, 8);
+            p.pillBg = Color::rgb(46, 34, 22);  p.pillRim = Color::rgb(148, 108, 60);
+            p.accPrimary = Color::rgb(251, 191, 36); p.accSecondary = Color::rgb(255, 138, 76); p.accTertiary = Color::rgb(56, 189, 248);
+            p.txtMain = Color::rgb(255, 248, 238); p.txtMuted = Color::rgb(206, 182, 154); p.txtDim = Color::rgb(162, 138, 112);
+            p.bgAlpha = 0.94f; p.cardRad = 13.0f;
+            break;
+        case THEME_SAKURA:
+            p.bgTop = Color::rgb(21, 13, 23);   p.bgBot = Color::rgb(35, 19, 36);
+            p.hdrTop = Color::rgb(52, 26, 52);  p.hdrBot = Color::rgb(28, 16, 30);
+            p.trackBg = Color::rgb(16, 10, 18);
+            p.pillBg = Color::rgb(52, 30, 56);  p.pillRim = Color::rgb(168, 94, 158);
+            p.accPrimary = Color::rgb(244, 114, 182); p.accSecondary = Color::rgb(192, 132, 252); p.accTertiary = Color::rgb(251, 191, 36);
+            p.txtMain = Color::rgb(255, 244, 252); p.txtMuted = Color::rgb(214, 176, 206); p.txtDim = Color::rgb(172, 134, 164);
+            p.bgAlpha = 0.94f; p.cardRad = 14.0f;
             break;
         case THEME_VICE:
         default:
