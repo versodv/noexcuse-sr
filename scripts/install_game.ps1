@@ -17,7 +17,8 @@ param(
     [string]$DxcPath = "",
     [switch]$Rdna2,
     [switch]$Uninstall,
-    [switch]$NoGui
+    [switch]$NoGui,
+    [switch]$ExactDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -316,13 +317,13 @@ function Get-UserDownloadsPath() {
 function Test-IsExcludedScanPath([string]$Path) {
     if (!$Path) { return $true }
     if (Test-RxInv $Path '\\(yedek|belgeler|\$recycle\.bin|system volume information|windows|appdata|programdata|common files|windowsapps)(\\|$)') { return $true }
-    if (Test-RxInv $Path '\\(tools|redmod|_original[^\\]*|original[\s_-]*files|clean[\s_-]*files|nodvd|crack|cracks|backup|backups|redist|_commonredist|directx|vcredist|prereq|prereqs|installers|crashpad|crashreporter|support|sdk|fidelityfx-sdk[^\\]*|noexcuse-fg[^\\]*|noexcuse-sr[^\\]*|rdna3-rdna2-fsr[^\\]*|rdna3-mlfg|\.egstore|\.git|node_modules)(\\|$)') { return $true }
+    if (Test-RxInv $Path '\\(tools|redmod|_original[^\\]*|_disabled[^\\]*|disabled[\s_-][^\\]*|[^\\]*_disabled_[^\\]*|original[\s_-]*files|clean[\s_-]*files|nodvd|crack|cracks|backup|backups|redist|_commonredist|directx|vcredist|prereq|prereqs|installers|crashpad|crashreporter|support|sdk|fidelityfx-sdk[^\\]*|noexcuse-fg[^\\]*|noexcuse-sr[^\\]*|rdna3-rdna2-fsr[^\\]*|rdna3-mlfg|\.egstore|\.git|node_modules)(\\|$)') { return $true }
     return $false
 }
 
 function Test-IsPrunedSubdirName([string]$LeafName, [bool]$AllowNoExcuseSkip = $true) {
     if (!$LeafName) { return $true }
-    if (Test-RxInv $LeafName '^(yedek|belgeler|\$recycle\.bin|system volume information|windows|appdata|programdata|common files|tools|redmod|_original.*|original[\s_-]*files|clean[\s_-]*files|nodvd|crack|cracks|backup|backups|redist|_commonredist|directx|vcredist|prereq|prereqs|installers|crashpad|crashreporter|support|sdk|fidelityfx-sdk.*|\.egstore|\.git|node_modules|paks|movies|videos|audio|sound|sounds|localization|locales|saved|logs|shadercache|shader_cache|temp|tmp|cache|webcache|browsercache)$') {
+    if (Test-RxInv $LeafName '^(yedek|belgeler|\$recycle\.bin|system volume information|windows|appdata|programdata|common files|tools|redmod|_original.*|_disabled.*|disabled[\s_-].*|.*_disabled_.*|original[\s_-]*files|clean[\s_-]*files|nodvd|crack|cracks|backup|backups|redist|_commonredist|directx|vcredist|prereq|prereqs|installers|crashpad|crashreporter|support|sdk|fidelityfx-sdk.*|\.egstore|\.git|node_modules|paks|movies|videos|audio|sound|sounds|localization|locales|saved|logs|shadercache|shader_cache|temp|tmp|cache|webcache|browsercache)$') {
         return $true
     }
     if ($AllowNoExcuseSkip -and (Test-RxInv $LeafName '^(noexcuse-fg|noexcuse-sr|rdna3-rdna2-fsr|rdna3-mlfg)')) {
@@ -991,9 +992,12 @@ function Get-InstalledFsrGames() {
 }
 
 function Find-TargetDir([string]$Root) {
+    if ($ExactDir) { return $Root }
     foreach ($p in @("amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_dx12.dll", "amd_fidelityfx_loader_dx12.dll")) {
         if ([System.IO.File]::Exists((Join-Path $Root $p))) { return $Root }
     }
+    # If this folder already contains another FidelityFX DLL (e.g. FG-only), never jump to another/backup folder!
+    if ([System.IO.File]::Exists((Join-Path $Root "amd_fidelityfx_framegeneration_dx12.dll"))) { return $Root }
     $rx = '^amd_fidelityfx_(upscaler_|loader_)?dx12\.dll$'
     $hits = @(Find-FsrDllsSafe $Root 7 $rx $true)
     if ($hits.Count -gt 0) { return ([System.IO.Path]::GetDirectoryName([string]$hits[0])) }
@@ -1001,6 +1005,8 @@ function Find-TargetDir([string]$Root) {
     for ($up = 0; $up -lt 2; $up++) {
         $probe = [System.IO.Path]::GetDirectoryName($probe)
         if (!$probe -or $probe.Length -le 4) { break }
+        $probeLeaf = [System.IO.Path]::GetFileName($probe)
+        if (!$probeLeaf -or (Test-RxInv $probeLeaf $script:LibStopPattern)) { break }
         $upHits = @(Find-FsrDllsSafe $probe 7 $rx $true)
         if ($upHits.Count -gt 0) { return ([System.IO.Path]::GetDirectoryName([string]$upHits[0])) }
     }
@@ -1265,6 +1271,7 @@ if (!(Test-DirWritable $TargetDir)) {
     if ($DxcPath)     { $elevArgs += @("-DxcPath", "`"$($DxcPath.TrimEnd('\'))`"") }
     if ($Rdna2)       { $elevArgs += "-Rdna2" }
     if ($Uninstall)   { $elevArgs += "-Uninstall" }
+    if ($ExactDir)    { $elevArgs += "-ExactDir" }
     if ($NoGui)       { $elevArgs += "-NoGui" }
     try {
         $p = Start-Process powershell -Verb RunAs -ArgumentList $elevArgs -Wait -PassThru
