@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Universal 1-Click Game Installer for NoExcuse-SR v2.2.1 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2).
+    Universal 1-Click Game Installer for NoExcuse-SR v2.2.2 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2; Native FP8 Passthrough + RCAS on RDNA 4).
 
 .DESCRIPTION
     Automatically locates (or downloads from official AMD FidelityFX SDK v2.4.0) the official AMD FSR 4.1.2.4555
@@ -28,7 +28,7 @@ $ShaderPackVer = "v2.2.0"
 $CompatShaderPackVers = @("v2.2.0")
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v2.2.1 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v2.2.2 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Check if user opened install_game.bat directly inside an unextracted Windows ZIP preview
@@ -1072,10 +1072,30 @@ if (!$Uninstall) {
         }
     }
 
+    $isRdna4Gpu = $false
+    if (!$Rdna2) {
+        try {
+            $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
+            foreach ($gpu in $gpus) {
+                if (($gpu.PNPDeviceID -and $gpu.PNPDeviceID -match '(?i)VEN_1002&DEV_75[5-9][0-9A-F]') -or
+                    ($gpu.Name -and $gpu.Name -match '(?i)Radeon.*RX\s*90[0-9]{2}')) {
+                    $isRdna4Gpu = $true
+                    break
+                }
+            }
+        } catch {}
+    }
+
     $verText = if (Test-Path $verCache) { (Get-Content $verCache -Raw -ErrorAction SilentlyContinue) } else { "" }
     if ($null -eq $verText) { $verText = "" }
     $packFresh = (Test-Path $verCache) -and ($CompatShaderPackVers -contains $verText.Trim())
-    $hasPack   = (Test-Path $binCache) -and ((Get-Item $binCache).Length -gt 1MB) -and $packFresh
+    $hasPack   = $isRdna4Gpu -or ((Test-Path $binCache) -and ((Get-Item $binCache).Length -gt 1MB) -and $packFresh)
+    if ($isRdna4Gpu) {
+        if (Test-Path $binCache) {
+            try { Remove-FileSafe $binCache } catch {}
+        }
+        Write-Host "[RDNA 4 NATIVE] Detected AMD RDNA 4 GPU -> Skipping RDNA 2/3 INT8 shader cache (native FP8 WMMA + RCAS active)." -ForegroundColor Green
+    }
 
     Write-Host "[1/2] Checking global FSR 4.1.2 core & 528-shader cache..." -ForegroundColor Cyan
 
@@ -1155,11 +1175,15 @@ if (!$Uninstall) {
             & $TranspilerExe @txArgs
             if ($LASTEXITCODE -ne 0) { throw "Local shader transpilation failed." }
             Set-Content -Path $verCache -Value $ShaderPackVer -Encoding ASCII
-        } else {
+        } elseif (!$isRdna4Gpu) {
             Set-Content -Path $verCache -Value $ShaderPackVer -Encoding ASCII
         }
     }
-    Write-Host "[OK] Global FSR 4.1.2 core & 528-shader cache ready: $LocalCache" -ForegroundColor Green
+    if ($isRdna4Gpu) {
+        Write-Host "[OK] Global FSR 4.1.2 core ready (RDNA 4 Native FP8 passthrough): $LocalCache" -ForegroundColor Green
+    } else {
+        Write-Host "[OK] Global FSR 4.1.2 core & 528-shader cache ready: $LocalCache" -ForegroundColor Green
+    }
 }
 
 # =====================================================================

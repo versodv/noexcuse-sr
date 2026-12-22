@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -166,6 +167,8 @@ static bool g_initialized = false;
 static bool g_needsAmdExt = false;
 static bool g_hasTurboOdd = false;
 static bool g_hasLite = false;
+static std::atomic<bool>     g_isRdna4Native{false};
+static std::atomic<bool>     g_rdna4Checked{false};
 static std::atomic<int>      g_srMode{0}; // 0 = FSR4+ (Exact Hybrid), 1 = FSR4- (HW-12P), 2 = FSR4- Lite (QTR-12P)
 static std::atomic<int>      g_srSharpness{-1}; // -1 = Auto (game default), 0 = Force Off, 1..100 = Force RCAS (%)
 static std::atomic<int>      g_gameSharpness{-1}; // -1 = unknown yet, 0 = game RCAS Off, 1..100 = game RCAS (%)
@@ -827,7 +830,7 @@ static bool ensureInit() {
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
         int actMode = g_srMode.load(std::memory_order_relaxed);
         const char* actName = (actMode == 2 && g_hasLite) ? "FSR4- Lite (QTR-12P)" : (actMode >= 1 ? "FSR4- (HW-12P)" : "FSR4+ (Exact Hybrid)");
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.1 initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.2 initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
             wideToUtf8(coreSource).c_str(), actName, shBuf);
     }
@@ -1262,8 +1265,49 @@ static HRESULT STDMETHODCALLTYPE hkCreatePSO2(
     return orig(d, desc, riid, pp);
 }
 
+static bool isRdna4PciDevice(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x1002u) return false;
+    // Navi 44 / Navi 48 (RDNA 4 RX 9000 series: RX 9060 / 9070 / 9070 XT)
+    return (deviceId >= 0x7550u && deviceId <= 0x759Fu);
+}
+
+static bool detectRdna4Device(ID3D12Device* dev) {
+    if (!dev) return g_isRdna4Native.load(std::memory_order_acquire);
+    if (g_rdna4Checked.load(std::memory_order_acquire)) {
+        return g_isRdna4Native.load(std::memory_order_acquire);
+    }
+    typedef HRESULT (WINAPI *PFN_CreateDXGIFactory1)(REFIID, void**);
+    HMODULE hDxgi = GetModuleHandleA("dxgi.dll");
+    if (!hDxgi) hDxgi = LoadLibraryA("dxgi.dll");
+    auto pCreateFac = hDxgi ? reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(hDxgi, "CreateDXGIFactory1")) : nullptr;
+    bool isR4 = false;
+    if (pCreateFac) {
+        IDXGIFactory4* fac = nullptr;
+        if (SUCCEEDED(pCreateFac(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&fac))) && fac) {
+            LUID luid = dev->GetAdapterLuid();
+            IDXGIAdapter1* adp = nullptr;
+            if (SUCCEEDED(fac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adp))) && adp) {
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adp->GetDesc1(&ad))) {
+                    isR4 = isRdna4PciDevice(ad.VendorId, ad.DeviceId);
+                    if (isR4) {
+                        std::string gpuName = wideToUtf8(ad.Description);
+                        logMsg("[FSR4-OPT] RDNA 4 GPU detected (0x%04X:0x%04X, %s) -> Native FP8 passthrough mode (zero shader patching; Monolithic FSR 4.1.2 upgrade & RCAS active).\n",
+                            ad.VendorId, ad.DeviceId, gpuName.c_str());
+                    }
+                }
+                adp->Release();
+            }
+            fac->Release();
+        }
+    }
+    g_isRdna4Native.store(isR4, std::memory_order_release);
+    g_rdna4Checked.store(true, std::memory_order_release);
+    return isR4;
+}
+
 static void hookDevice(ID3D12Device* dev) {
-    if (!dev || g_shaderCache.empty()) return;
+    if (!dev || g_shaderCache.empty() || g_isRdna4Native.load(std::memory_order_acquire)) return;
     void** vt = *reinterpret_cast<void***>(dev);
     std::lock_guard<std::mutex> lk(g_hookMtx);
     if (g_vtableHooks.find(vt) != g_vtableHooks.end()) return;
@@ -1561,8 +1605,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
             effectiveDesc = &upCopy.header;
         }
     }
+    bool isRdna4 = false;
     if (dev) {
-        hookDevice(dev);
+        isRdna4 = detectRdna4Device(dev);
+        if (!isRdna4) hookDevice(dev);
         sr_ov::StandaloneOverlay::instance().bindCallbacks(
             NoExcuseSR_GetMode, NoExcuseSR_SetMode, NoExcuseSR_HasTurbo,
             NoExcuseSR_GetSharpness, NoExcuseSR_SetSharpness, NoExcuseSR_GetGameSharpness);
@@ -1579,7 +1625,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
     t_patchedCount = 0;
     t_missedCount = 0;
     t_fallbackCount = 0;
-    t_forceStock = false;
+    t_forceStock = isRdna4;
     t_useModelA = isUltraPerfRatio(maxRw, maxRh, maxUw, maxUh);
     t_newTurbo = {};
     ffxReturnCode_t rc = g_origCreateContext(context, effectiveDesc, memCb);
@@ -1619,7 +1665,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
 
     if (rc == 0 && context && *context) {
         ContextInfo ci{};
-        ci.maxUpW = maxUw; ci.maxUpH = maxUh; ci.stockOnly = false; ci.isDrs = isDrs; ci.isHdr = isHdr;
+        ci.maxUpW = maxUw; ci.maxUpH = maxUh; ci.stockOnly = isRdna4; ci.isDrs = isDrs; ci.isHdr = isHdr;
         ci.turbo = createdTurbo;
         std::lock_guard<std::mutex> lk(g_ctxMtx);
         g_ctxInfo[*context] = ci;
@@ -1739,7 +1785,8 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
 
     ContextInfo ci{};
     int runMode = 0;
-    const int reqMode = g_hasTurboOdd ? g_srMode.load(std::memory_order_acquire) : 0;
+    const bool isRdna4 = g_isRdna4Native.load(std::memory_order_acquire);
+    const int reqMode = (!isRdna4 && g_hasTurboOdd) ? g_srMode.load(std::memory_order_acquire) : 0;
     const int effMode = (reqMode == 2 && !g_hasLite) ? 1 : reqMode;
     if (effMode <= 0) {
         // Lock-free fast path in FSR4+ (Exact) mode: ZERO mutexes, ZERO CommandList hooks!
@@ -1782,7 +1829,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* de
     t_patchedCount = 0;
     t_missedCount = 0;
     t_fallbackCount = 0;
-    t_forceStock = ci.stockOnly;
+    t_forceStock = ci.stockOnly || isRdna4;
     t_useModelA = useA;
     t_newTurbo = {};
     t_activeSrMode = runMode;
@@ -1850,12 +1897,13 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) {
 // Interop C API for live in-game Exact <-> Turbo toggling (used by both NoExcuse-FG unified menu & standalone SR overlay)
 int NoExcuseSR_HasTurbo() {
     ensureInit();
+    if (g_isRdna4Native.load(std::memory_order_acquire)) return 0;
     return g_hasLite ? 2 : (g_hasTurboOdd ? 1 : 0);
 }
 
 int NoExcuseSR_GetMode() {
     ensureInit();
-    if (!g_hasTurboOdd) return 0;
+    if (g_isRdna4Native.load(std::memory_order_acquire) || !g_hasTurboOdd) return 0;
     int m = g_srMode.load(std::memory_order_acquire);
     if (m == 2 && !g_hasLite) m = 1;
     return m;
@@ -1863,6 +1911,7 @@ int NoExcuseSR_GetMode() {
 
 int NoExcuseSR_SetMode(int mode) {
     ensureInit();
+    if (g_isRdna4Native.load(std::memory_order_acquire)) return 0;
     int maxM = g_hasLite ? 2 : (g_hasTurboOdd ? 1 : 0);
     int eff = (mode < 0) ? 0 : (mode > maxM ? maxM : mode);
     int prev = g_srMode.exchange(eff, std::memory_order_acq_rel);
@@ -1947,7 +1996,8 @@ static_assert(sizeof(NoExcuseMenuRowV1) == 272, "NoExcuseMenuRowV1 ABI size mism
 
 int NoExcuseSR_MenuGetCount() {
     ensureInit();
-    return (g_hasTurboOdd ? 1 : 0) + 1;
+    const bool hasModeRow = g_hasTurboOdd && !g_isRdna4Native.load(std::memory_order_acquire);
+    return (hasModeRow ? 1 : 0) + 1;
 }
 
 int NoExcuseSR_MenuGetRow(int index, int hoverSub, NoExcuseMenuRowV1* outRow) {
@@ -1957,8 +2007,9 @@ int NoExcuseSR_MenuGetRow(int index, int hoverSub, NoExcuseMenuRowV1* outRow) {
     memset(outRow, 0, sizeof(NoExcuseMenuRowV1));
     outRow->structSize = savedSize;
 
-    const int rcasIdx = g_hasTurboOdd ? 1 : 0;
-    if (g_hasTurboOdd && index == 0) {
+    const bool hasModeRow = g_hasTurboOdd && !g_isRdna4Native.load(std::memory_order_acquire);
+    const int rcasIdx = hasModeRow ? 1 : 0;
+    if (hasModeRow && index == 0) {
         const int curMode = NoExcuseSR_GetMode();
         const int optCnt  = g_hasLite ? 3 : 2;
         const int showSr  = (hoverSub >= 0 && hoverSub < optCnt) ? hoverSub : curMode;
@@ -2021,8 +2072,9 @@ int NoExcuseSR_MenuGetRow(int index, int hoverSub, NoExcuseMenuRowV1* outRow) {
 
 int NoExcuseSR_MenuAction(int index, int action, int param) {
     ensureInit();
-    const int rcasIdx = g_hasTurboOdd ? 1 : 0;
-    if (g_hasTurboOdd && index == 0) {
+    const bool hasModeRow = g_hasTurboOdd && !g_isRdna4Native.load(std::memory_order_acquire);
+    const int rcasIdx = hasModeRow ? 1 : 0;
+    if (hasModeRow && index == 0) {
         const int optCnt = g_hasLite ? 3 : 2;
         int cur = NoExcuseSR_GetMode();
         int next = cur;
@@ -2101,7 +2153,11 @@ static void optiSrDrawTab(void*) {
 
     if (OPTI_API_HAS(api, Section)) api->Section("NoExcuse-SR — Super Resolution Mode");
 
-    if (g_hasTurboOdd) {
+    if (g_isRdna4Native.load(std::memory_order_acquire)) {
+        if (OPTI_API_HAS(api, TextDisabled)) {
+            api->TextDisabled("RDNA 4 Native FP8 active (zero shader patching; Monolithic FSR 4.1.2 upgrade & RCAS active).");
+        }
+    } else if (g_hasTurboOdd) {
         const char* modeItems[3] = {
             "FSR4+ (Default — Higher Fidelity)",
             "FSR4- (Half-Width 12P + AlphaGuard D)",
@@ -2193,7 +2249,7 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
 
     bool ok = api->RegisterTab(plugin, "NoExcuse-SR", "FSR4+ / FSR4- / FSR4- Lite & Pre-HUD RCAS", &optiSrDrawTab, nullptr);
     if (ok && OPTI_API_HAS(api, Log)) {
-        api->Log(plugin, OptiLog_Info, "NoExcuse-SR v2.2.1 OptiScaler plugin tab registered.");
+        api->Log(plugin, OptiLog_Info, "NoExcuse-SR v2.2.2 OptiScaler plugin tab registered.");
     }
     return ok;
 }

@@ -313,6 +313,15 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: No AMD GPU adapter found.\n");
         return 1;
     }
+    if (adapterDeviceId >= 0x7550u && adapterDeviceId <= 0x759Fu) {
+        printf("\n[RDNA 4 NATIVE] AMD RDNA 4 GPU detected (DeviceId=0x%04X).\n", adapterDeviceId);
+        printf("  RDNA 4 runs native hardware FP8 WMMA directly from official fsr412_core.dll!\n");
+        printf("  Skipping RDNA 2/3 INT8 shader cache generation (not needed and incompatible with RDNA 4 FP8 dispatch layout).\n");
+        adp->Release();
+        fac->Release();
+        FreeLibrary(hm);
+        return 0;
+    }
     bool useRdna2 = forceRdna2 || isRdna2DeviceId(adapterDeviceId);
 
     ID3D12Device* dev = nullptr;

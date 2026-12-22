@@ -1,22 +1,18 @@
-# NoExcuse-SR __TAG__ — OptiScaler Plugin SDK v3, Double-Wrap Guard & Per-Game Logging
+# NoExcuse-SR __TAG__ — RDNA 4 Native FP8 Passthrough Guard (Fixes Half-Black Screen on RX 9000)
 
 > [!NOTE]
-> **Stability & Integration Release (__TAG__ vs v2.2.0):** Reuses the existing `v2.2.0` unified **528-shader** cache immediately with zero recompilation wait (`$ShaderPackVer = "v2.2.0"`).
+> **Hotfix Release (__TAG__ vs v2.2.1):** Fixes half-black rendering on **RDNA 4 (RX 9060 / 9070 / 9070 XT)** GPUs (such as Silent Hill 2, #1). On RDNA 2 & RDNA 3, reuses the existing `v2.2.0` unified **528-shader** cache immediately with zero recompilation wait (`$ShaderPackVer = "v2.2.0"`).
 
-## What's New in __TAG__ (vs v2.2.0)
+## What's New in __TAG__ (vs v2.2.1)
 
-### 1. OptiScaler Plugin SDK v3 Tab (`src/optiscaler_plugin.h`, `src/proxy_dll.cpp`, `src/proxy_dll.def`)
-- Exports `OptiPluginInit` to register the live **`PLUGINS → NoExcuse-SR`** tab inside OptiScaler v10+ with real-time `FSR4+ / FSR4- / FSR4- Lite` and `RCAS` sharpness controls.
-- Standalone overlay checks `m_externalHost` alongside `isNoExcuseFgHostPresent()` so OptiScaler / NoExcuse-FG remains the sole menu host with zero UI overlap.
+### 1. RDNA 4 Native FP8 Passthrough Guard (`src/proxy_dll.cpp`, `src/fsr412_transpiler.cpp`, `scripts/install_game.ps1`)
+- **Root Cause Fixed (#1):** On RDNA 4 GPUs (`0x1002:0x7550–0x759F`), `fsr412_core.dll` natively dispatches RDNA 4 FP8 WMMA shaders using a different threadgroup grid than RDNA 2/3 INT8 shaders. Previously, the transpiler captured RDNA 4 stock hashes and mapped them to RDNA 3 INT8 shaders, causing only the left half of the screen to render.
+- **Runtime Guard (`src/proxy_dll.cpp`):** Dynamically queries the `ID3D12Device` DXGI adapter LUID (`0x1002:0x7550–0x759F`). On RDNA 4, NoExcuse-SR automatically switches to **Native FP8 passthrough mode** (zero shader patching), while preserving **Monolithic FSR 3.1 → FSR 4.1.2 upgrade** and live pre-HUD **RCAS Sharpness** override in the `[Home]` menu and OptiScaler tab.
+- **Transpiler & Installer (`src/fsr412_transpiler.cpp`, `scripts/install_game.ps1`):** Detects RDNA 4 GPUs, skips RDNA 2/3 INT8 shader cache compilation (and cleans any stale `fsr412_rdna3_opt.bin`), and installs `fsr412_core.dll` + proxy cleanly.
 
-### 2. Double-Wrap Prevention (Runtime + Installer)
-- **Runtime PE64 Validator (`src/proxy_dll.cpp`):** `inspectCoreDllCandidate()` / `tryLoadValidatedCoreDll()` rejects non-PE files, oversized packed `.rsrc` (`>10 MB`), missing FFX exports, `NoExcuseSR_*`/`NoExcuseFG_*`/`OptiPluginInit` exports, and wrapper markers before `LoadLibraryW`, falling back cleanly to `%LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_core.dll`.
-- **Installer (`scripts/install_game.ps1`):** Fixes the 10–65 MiB blind spot in `Test-IsOurSrWrapper`, requires valid AMD Authenticode signatures in `Test-OfficialFsr412Dll`, self-heals wrapper `.old` backups on install, fixes missing `shader_pack_ver.txt` freshness checks, and safely cleans legacy `fsr412_orig_*.dll` debris.
-
-### 3. Per-Game Log Contract, INI Race Fix & Overlay Polish
-- **Per-Game SR Log:** Writes primary log to `<selfDir>\fsr412_rdna3_opt.log` (with fallback to `%LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_rdna3_opt.log`) including timestamp, PID, and full `.exe` path header.
-- **Coalescing Atomic INI Writer:** Replaces per-toggle detached `CreateThread` writes with a single mutex-guarded worker reading current atomic `g_srMode` / `g_srSharpness` so the last state always wins (`Mode = FSR4+ | FSR4- | FSR4- Lite`, `Sharpness = Auto | 0.00..1.00`).
-- **Fixes:** Logs Mode 2 correctly as `"FSR4- Lite"`, walks the full `pNext` chain for RCAS override (RAII splice-restore), adds `'3'` hotkey for `FSR4- Lite`, and reads `%LOCALAPPDATA%\NoExcuseLauncher\theme_sync.ini` palette in the standalone overlay.
+### 2. Includes Everything from `v2.2.1`
+- OptiScaler Plugin SDK v3 native `PLUGINS → NoExcuse-SR` tab (`OptiPluginInit`).
+- Runtime PE64 + installer double-wrap prevention, per-game `fsr412_rdna3_opt.log`, and coalescing atomic INI writer.
 
 ---
 
@@ -24,4 +20,4 @@
 > **Single-Player Games Only:** Do not use NoExcuse-SR in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
 
 > [!IMPORTANT]
-> **Zero Proprietary AMD Blobs:** This release archive contains only local build/install tools and the lock-free proxy DLL; shaders are generated locally on first install.
+> **Zero Proprietary AMD Blobs:** This release archive contains only local build/install tools and the lock-free proxy DLL; shaders are generated locally on first install (RDNA 2 & RDNA 3 only).
