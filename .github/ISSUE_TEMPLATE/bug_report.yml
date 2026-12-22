@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a rendering, performance, or installation issue in NoExcuse-SR
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check **[Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)** first, and attach `fsr412_rdna3_opt.log` (or the Launcher's **Collect Diagnostics** `.zip`) so we can diagnose quickly.
+
+  - type: input
+    id: game
+    attributes:
+      label: Game Name & Layout
+      placeholder: "e.g., Silent Hill 2 (Steam, Monolithic) or Cyberpunk 2077 (Modular)"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, Driver & OS
+      placeholder: "e.g., RX 7800 XT / RX 9060 XT / RX 6800 — Adrenalin 26.11.2, Windows 11"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Active NoExcuse-SR Mode
+      options:
+        - "FSR4+ (Default)"
+        - "FSR4- (Half-Width)"
+        - "FSR4- Lite (Quarter 2x2)"
+        - "RDNA 4 Native FP8 Passthrough"
+        - "Using with OptiScaler"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: NoExcuse-SR Version
+      placeholder: "e.g., v2.2.2"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Flight Checklist
+      options:
+        - label: The game runs in **DirectX 12** with **FSR Upscaling** enabled in-game
+          required: true
+        - label: I tested on the latest release of NoExcuse-SR
+          required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Issue Description
+      description: Describe the visual glitch, crash, or install problem (and steps to reproduce).
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & Screenshots
+      description: Drag-and-drop `fsr412_rdna3_opt.log` (from the game folder) or `NoExcuse_Diag_*.zip` from NoExcuse Launcher, plus screenshots if visual.
+      placeholder: "Drop fsr412_rdna3_opt.log / NoExcuse_Diag_*.zip / screenshots here..."
+    validations:
+      required: false

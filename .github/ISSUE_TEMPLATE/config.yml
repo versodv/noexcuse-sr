@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Troubleshooting & FAQ (Read First!)
+    url: https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md
+    about: Solutions for [Home] menu not opening, DX12/FSR 3.1+ requirements, RDNA 4 Native FP8, OptiScaler, and antivirus alerts.
+  - name: NoExcuse-FG Issues (Frame Generation / MFG)
+    url: https://github.com/versodv/noexcuse-fg/issues
+    about: Report Multi-Frame Generation, pacing, HUD, or Linux/Proton issues on the NoExcuse-FG repository.
+  - name: NoExcuse Launcher Issues
+    url: https://github.com/versodv/noexcuse-launcher/issues
+    about: Report game scanning, UI, or update issues on the NoExcuse Launcher repository.

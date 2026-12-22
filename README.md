@@ -1,5 +1,7 @@
 # NoExcuse-SR v2.2.2
 
+> **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · [NoExcuse-FG (2×–6× Frame Gen)](https://github.com/versodv/noexcuse-fg) · **NoExcuse-SR (FSR4+ / FSR4-)** · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
+
 **Faster, Cleaner FSR 4 Super Resolution for AMD RDNA 3 & RDNA 2 — Plus Native FSR 4.1.2 Upgrade & Live RCAS on RDNA 4**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-sr?label=Release&color=ff429e)](https://github.com/versodv/noexcuse-sr/releases/latest)
