@@ -7,6 +7,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-sr?label=Release&color=ff429e)](https://github.com/versodv/noexcuse-sr/releases/latest)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![NoExcuse-FG Compatible](https://img.shields.io/badge/NoExcuse--FG-v1.5.7.7%2B%20ABI%20v1%20Menu-00d4ff)](https://github.com/versodv/noexcuse-fg)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
 > [!IMPORTANT]
 > **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
