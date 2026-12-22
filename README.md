@@ -69,9 +69,9 @@ Switch between all three modes live on **RDNA 3 & RDNA 2** (measured on RX 7800 
 
 ## Hardware Support
 
-- **RDNA 3 (`RX 7000` / `780M` / `890M`):** Fully verified on RX 7800 XT.
-- **RDNA 2 (`RX 6000` / `680M`):** Implemented and dispatch-layout verified; community RX 6000 benchmarks and reports are welcome.
-- **RDNA 4 (`RX 9000`):** Automatic Native FP8 passthrough (zero shader patching; Monolithic FSR 4.1.2 upgrade + live RCAS active).
+- **RDNA 4 (`RX 9000`):** Completely safe to install automatically (including via [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher)) — automatically engages **Native FP8 passthrough** (zero RDNA 2/3 shader patching or shader compilation) while upgrading **FSR 3.1 → FSR 4.1.2** and enabling live **RCAS** sharpness control. *(`FSR4-` / `FSR4- Lite` modes are RDNA 2/3-only and automatically hidden on RDNA 4.)*
+- **RDNA 3 (`RX 7000` / `780M` / `890M`):** Full `FSR4+` / `FSR4-` / `FSR4- Lite` + live RCAS; verified on RX 7800 XT.
+- **RDNA 2 (`RX 6000` / `680M`):** Full `FSR4+` / `FSR4-` / `FSR4- Lite` + live RCAS implemented and dispatch-layout verified; community RX 6000 benchmarks and reports are welcome.
 
 ---
 
