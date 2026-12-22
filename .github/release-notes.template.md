@@ -1,16 +1,17 @@
-# NoExcuse-SR __TAG__ — RDNA 4 Native FP8 Passthrough Guard (Fixes Half-Black Screen on RX 9000)
+# NoExcuse-SR __TAG__ — Safe Exact-Directory Installer & `_disabled*` Folder Guard
 
 > [!NOTE]
-> **Hotfix Release (__TAG__ vs v2.2.1):** Fixes half-black rendering on **RDNA 4 (RX 9060 / 9070 / 9070 XT)** GPUs (such as Silent Hill 2, #1). On RDNA 2 & RDNA 3, reuses the existing `v2.2.0` unified **528-shader** cache immediately with zero recompilation wait (`$ShaderPackVer = "v2.2.0"`).
+> **Hotfix Release (__TAG__ vs v2.2.2):** Hardens `install_game.ps1` so automated/Launcher installs can never spill into `_disabled*`, backup, or sibling library folders. On RDNA 2 & RDNA 3, reuses the existing `v2.2.0` unified **528-shader** cache immediately with zero recompilation wait (`$ShaderPackVer = "v2.2.0"`).
 
-## What's New in __TAG__ (vs v2.2.1)
+## What's New in __TAG__ (vs v2.2.2)
 
-### 1. RDNA 4 Native FP8 Passthrough Guard (`src/proxy_dll.cpp`, `src/fsr412_transpiler.cpp`, `scripts/install_game.ps1`)
-- **Root Cause Fixed (#1):** On RDNA 4 GPUs (`0x1002:0x7550–0x759F`), `fsr412_core.dll` natively dispatches RDNA 4 FP8 WMMA shaders using a different threadgroup grid than RDNA 2/3 INT8 shaders. Previously, the transpiler captured RDNA 4 stock hashes and mapped them to RDNA 3 INT8 shaders, causing only the left half of the screen to render.
-- **Runtime Guard (`src/proxy_dll.cpp`):** Dynamically queries the `ID3D12Device` DXGI adapter LUID (`0x1002:0x7550–0x759F`). On RDNA 4, NoExcuse-SR automatically switches to **Native FP8 passthrough mode** (zero shader patching), while preserving **Monolithic FSR 3.1 → FSR 4.1.2 upgrade** and live pre-HUD **RCAS Sharpness** override in the `[Home]` menu and OptiScaler tab.
-- **Transpiler & Installer (`src/fsr412_transpiler.cpp`, `scripts/install_game.ps1`):** Detects RDNA 4 GPUs, skips RDNA 2/3 INT8 shader cache compilation (and cleans any stale `fsr412_rdna3_opt.bin`), and installs `fsr412_core.dll` + proxy cleanly.
+### 1. Safe `Find-TargetDir` & `-ExactDir` Installer Guard (`scripts/install_game.ps1`)
+- Added `-ExactDir` switch (passed automatically by NoExcuse Launcher v1.2.4+) to lock installs strictly to the selected DLL directory.
+- Added `$script:LibStopPattern` boundary check (`common`, `steamapps`, `Games`, `Epic Games`, etc.) so parent-directory probing never crosses into a shared library root or sibling folders.
+- Added `_disabled*`, `disabled_*`, and `*_disabled_*` to excluded/pruned scan paths, and prevented jumping out of a directory that already contains `amd_fidelityfx_framegeneration_dx12.dll`.
 
-### 2. Includes Everything from `v2.2.1`
+### 2. Includes Everything from `v2.2.2`
+- RDNA 4 (RX 9000) native FP8 passthrough guard + Monolithic FSR 3.1 → FSR 4.1.2 upgrade & live pre-HUD RCAS Sharpness.
 - OptiScaler Plugin SDK v3 native `PLUGINS → NoExcuse-SR` tab (`OptiPluginInit`).
 - Runtime PE64 + installer double-wrap prevention, per-game `fsr412_rdna3_opt.log`, and coalescing atomic INI writer.
 

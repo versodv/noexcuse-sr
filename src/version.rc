@@ -2,7 +2,7 @@
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 4,1,2,4555
- PRODUCTVERSION 2,2,2,0
+ PRODUCTVERSION 2,2,3,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -20,7 +20,7 @@ BEGIN
             VALUE "LegalCopyright", "Copyright (c) 2026 versodv - All Rights Reserved (Source-Available)\0"
             VALUE "OriginalFilename", "amd_fidelityfx_upscaler_dx12.dll\0"
             VALUE "ProductName", "NoExcuse-SR (noexcuse-sr)\0"
-            VALUE "ProductVersion", "2.2.2\0"
+            VALUE "ProductVersion", "2.2.3\0"
         END
     END
     BLOCK "VarFileInfo"

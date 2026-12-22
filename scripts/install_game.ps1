@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Universal 1-Click Game Installer for NoExcuse-SR v2.2.2 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2; Native FP8 Passthrough + RCAS on RDNA 4).
+    Universal 1-Click Game Installer for NoExcuse-SR v2.2.3 (FSR4+, FSR4-, & FSR4- Lite for RDNA 3 & RDNA 2; Native FP8 Passthrough + RCAS on RDNA 4).
 
 .DESCRIPTION
     Automatically locates (or downloads from official AMD FidelityFX SDK v2.4.0) the official AMD FSR 4.1.2.4555
@@ -29,7 +29,7 @@ $ShaderPackVer = "v2.2.0"
 $CompatShaderPackVers = @("v2.2.0")
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  NoExcuse-SR v2.2.2 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse-SR v2.2.3 — Universal FSR4+ / FSR4- / FSR4- Lite Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Check if user opened install_game.bat directly inside an unextracted Windows ZIP preview
