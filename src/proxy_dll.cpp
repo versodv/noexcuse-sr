@@ -23,6 +23,7 @@
 #include "cache_format.h"
 #include "sr_overlay.h"
 #include "optiscaler_plugin.h"
+#include "apu_compat.h"
 #include "ffx_api.h"
 #include "ffx_api_types.h"
 #include "ffx_api_dx12.h"
@@ -772,6 +773,11 @@ static bool ensureInit() {
         return false;
     }
 
+    noexcuse_apu::installCoreApuCompat(g_hOrig, [](uint16_t devId, uint32_t origFam, uint32_t origRev) {
+        logMsg("[FSR4-OPT] [APU-COMPAT] Remapped AMD APU (DeviceId=0x%04X, family=0x%X, rev=0x%X) -> Navi 2x (0x8F/0x28) for full 14-pass FSR 4.1.2 INT8\n",
+            (unsigned)devId, (unsigned)origFam, (unsigned)origRev);
+    });
+
     g_origConfigure      = reinterpret_cast<PFN_ffxConfigure>(GetProcAddress(g_hOrig, "ffxConfigure"));
     g_origCreateContext  = reinterpret_cast<PFN_ffxCreateContext>(GetProcAddress(g_hOrig, "ffxCreateContext"));
     g_origDestroyContext = reinterpret_cast<PFN_ffxDestroyContext>(GetProcAddress(g_hOrig, "ffxDestroyContext"));
@@ -830,7 +836,7 @@ static bool ensureInit() {
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
         int actMode = g_srMode.load(std::memory_order_relaxed);
         const char* actName = (actMode == 2 && g_hasLite) ? "FSR4- Lite (QTR-12P)" : (actMode >= 1 ? "FSR4- (HW-12P)" : "FSR4+ (Exact Hybrid)");
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.4 initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
+        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.5 initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
             wideToUtf8(coreSource).c_str(), actName, shBuf);
     }
@@ -2249,7 +2255,7 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
 
     bool ok = api->RegisterTab(plugin, "NoExcuse-SR", "FSR4+ / FSR4- / FSR4- Lite & Pre-HUD RCAS", &optiSrDrawTab, nullptr);
     if (ok && OPTI_API_HAS(api, Log)) {
-        api->Log(plugin, OptiLog_Info, "NoExcuse-SR v2.2.4 OptiScaler plugin tab registered.");
+        api->Log(plugin, OptiLog_Info, "NoExcuse-SR v2.2.5 OptiScaler plugin tab registered.");
     }
     return ok;
 }

@@ -26,6 +26,7 @@
 #include <chrono>
 #include "cache_format.h"
 #include "noexcuse_fp8_gen.h"
+#include "apu_compat.h"
 
 namespace fs = std::filesystem;
 
@@ -49,6 +50,8 @@ static uint32_t g_curCreateFlags = 0;
 static uint32_t g_curDispatchFlags = 0;
 static std::vector<CapturedShader> g_captured;
 static std::unordered_set<uint64_t> g_seenKey;
+static size_t g_seenTotalShaders = 0;
+static size_t g_seenFsr3Fallback = 0;
 
 static HRESULT (STDMETHODCALLTYPE *g_origCreateComputePSO)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**) = nullptr;
 static HRESULT (STDMETHODCALLTYPE *g_origCreatePSO2)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**) = nullptr;
@@ -90,8 +93,18 @@ static std::string extractEntryName(const void* bc, size_t len) {
 
 static void recordBytecode(const void* bc, size_t len) {
     if (!bc || len < 32) return;
+    ++g_seenTotalShaders;
     std::string nm = extractEntryName(bc, len);
-    if (!isTargetPass(nm)) return;
+    if (!isTargetPass(nm)) {
+        const char* p = static_cast<const char*>(bc);
+        for (size_t i = 0; i + 14 <= len; ++i) {
+            if (memcmp(p + i, "cbFSR3Upscaler", 14) == 0) {
+                ++g_seenFsr3Fallback;
+                break;
+            }
+        }
+        return;
+    }
     uint64_t h = fsr4opt::fnv1a64(bc, len);
     uint64_t dedup = h ^ ((uint64_t)len * 0x9E3779B97F4A7C15ULL) ^ (g_curIsModelA ? 0xA5A5A5A5A5A5A5A5ULL : 0ULL);
     if (!g_seenKey.insert(dedup).second) return;
@@ -283,6 +296,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: Failed to load %s (err=%lu)\n", dllPath.c_str(), GetLastError());
         return 1;
     }
+    noexcuse_apu::installCoreApuCompat(hm, [](uint16_t devId, uint32_t origFam, uint32_t origRev) {
+        printf("  [APU-COMPAT] Remapped AMD APU (DeviceId=0x%04X, family=0x%X, rev=0x%X) -> Navi 2x (0x8F/0x28) for full 14-pass FSR 4.1.2 INT8\n",
+            (unsigned)devId, (unsigned)origFam, (unsigned)origRev);
+    }, forceRdna2);
     auto pCreate   = reinterpret_cast<PFN_ffxCreateContext>(GetProcAddress(hm, "ffxCreateContext"));
     auto pDestroy  = reinterpret_cast<PFN_ffxDestroyContext>(GetProcAddress(hm, "ffxDestroyContext"));
     auto pDispatch = reinterpret_cast<PFN_ffxDispatch>(GetProcAddress(hm, "ffxDispatch"));
@@ -454,6 +471,10 @@ int main(int argc, char** argv) {
         if (expT)  expT->Release();
         if (o)     o->Release();
         printf("  Captured %-22s: %zu unique target shader permutations\n", label, g_captured.size() - before);
+        if (g_captured.size() == before) {
+            fprintf(stderr, "  DIAG: Saw %zu total shaders (%zu FSR3 fallback) with 0 matching FSR 4.1.2 INT8 passes.\n",
+                g_seenTotalShaders, g_seenFsr3Fallback);
+        }
         return (g_captured.size() > before);
     };
 
