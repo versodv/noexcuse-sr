@@ -54,7 +54,87 @@ static size_t g_seenTotalShaders = 0;
 static size_t g_seenFsr3Fallback = 0;
 
 static HRESULT (STDMETHODCALLTYPE *g_origCreateComputePSO)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**) = nullptr;
+static HRESULT (STDMETHODCALLTYPE *g_origCheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT) = nullptr;
 static HRESULT (STDMETHODCALLTYPE *g_origCreatePSO2)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**) = nullptr;
+
+static std::string g_dxcPathForDummy;
+static std::vector<uint8_t> g_dummyCs60;
+static bool g_dummyCs60Tried = false;
+static ID3D12RootSignature* g_emptyRootSig = nullptr;
+static size_t g_dummyPsoCount = 0;
+static bool g_win10SmLogged = false;
+static bool g_simWin10 = false;
+
+static bool runProcess(const std::string& exe, const std::string& args, const std::string& stdoutFile = "");
+static bool readFileBytes(const std::string& path, std::vector<uint8_t>& out);
+
+static bool ensureDummyCs60() {
+    if (g_dummyCs60Tried) return !g_dummyCs60.empty();
+    g_dummyCs60Tried = true;
+    fs::path tmpBase = fs::temp_directory_path() / ("noexcuse_dummy_cs60_" + std::to_string(GetCurrentProcessId()));
+    std::string hlslPath = tmpBase.string() + ".hlsl";
+    std::string csoPath  = tmpBase.string() + ".cso";
+    {
+        std::ofstream f(hlslPath, std::ios::binary);
+        if (!f) return false;
+        f << "[numthreads(1,1,1)] void main() {}\n";
+    }
+    bool ok = runProcess(g_dxcPathForDummy, "-T cs_6_0 -E main \"" + hlslPath + "\" -Fo \"" + csoPath + "\"")
+           && readFileBytes(csoPath, g_dummyCs60);
+    std::error_code ec;
+    fs::remove(hlslPath, ec);
+    fs::remove(csoPath, ec);
+    return ok && !g_dummyCs60.empty();
+}
+
+static HRESULT createDummyComputePSO(ID3D12Device* d, ID3D12RootSignature* rootSig, REFIID r, void** pp) {
+    if (!d || !pp || !g_origCreateComputePSO) return E_FAIL;
+    if (!ensureDummyCs60()) return E_FAIL;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC dummy{};
+    dummy.pRootSignature = rootSig;
+    dummy.CS = { g_dummyCs60.data(), g_dummyCs60.size() };
+    HRESULT hr = g_origCreateComputePSO(d, &dummy, r, pp);
+    if (SUCCEEDED(hr)) {
+        ++g_dummyPsoCount;
+        return hr;
+    }
+    if (!g_emptyRootSig) {
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        ID3DBlob* sigBlob = nullptr;
+        ID3DBlob* errBlob = nullptr;
+        if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)) && sigBlob) {
+            d->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&g_emptyRootSig));
+        }
+        if (sigBlob) sigBlob->Release();
+        if (errBlob) errBlob->Release();
+    }
+    if (g_emptyRootSig) {
+        dummy.pRootSignature = g_emptyRootSig;
+        hr = g_origCreateComputePSO(d, &dummy, r, pp);
+        if (SUCCEEDED(hr)) ++g_dummyPsoCount;
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE hkCheckFeatureSupport(
+    ID3D12Device* d, D3D12_FEATURE feature, void* pFeatureSupportData, UINT featureSupportDataSize) {
+    HRESULT hr = g_origCheckFeatureSupport(d, feature, pFeatureSupportData, featureSupportDataSize);
+    if (feature == D3D12_FEATURE_SHADER_MODEL && pFeatureSupportData &&
+        featureSupportDataSize >= sizeof(D3D12_FEATURE_DATA_SHADER_MODEL)) {
+        auto* sm = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
+        constexpr D3D_SHADER_MODEL kSm66 = static_cast<D3D_SHADER_MODEL>(0x66);
+        if (g_simWin10 || FAILED(hr) || sm->HighestShaderModel < kSm66) {
+            if (!g_win10SmLogged) {
+                g_win10SmLogged = true;
+                printf("  [WIN10-COMPAT] Inbox D3D12 reported SM=0x%X (hr=0x%08lX) < SM 6.6 -> enabling offline SM 6.6 capture shim%s\n",
+                    (unsigned)sm->HighestShaderModel, (unsigned long)hr, g_simWin10 ? " [SIMULATED]" : "");
+            }
+            sm->HighestShaderModel = kSm66;
+            return S_OK;
+        }
+    }
+    return hr;
+}
 
 static bool isTargetPass(const std::string& nm) {
     static const char* kTargets[] = {
@@ -122,27 +202,42 @@ static void recordBytecode(const void* bc, size_t len) {
 
 static HRESULT STDMETHODCALLTYPE hkCPO(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID r, void** pp) {
     if (desc && desc->CS.pShaderBytecode) recordBytecode(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
-    return g_origCreateComputePSO(d, desc, r, pp);
+    HRESULT hr = g_simWin10 ? E_INVALIDARG : g_origCreateComputePSO(d, desc, r, pp);
+    if (FAILED(hr) && desc && pp) {
+        HRESULT dhr = createDummyComputePSO(d, desc->pRootSignature, r, pp);
+        if (SUCCEEDED(dhr)) return dhr;
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE hkPO2(ID3D12Device2* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID r, void** pp) {
+    ID3D12RootSignature* rootSig = nullptr;
     if (desc && desc->pPipelineStateSubobjectStream && desc->SizeInBytes >= 24) {
         const uint8_t* p = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
         const uint8_t* end = p + desc->SizeInBytes;
+        bool foundCs = false;
         while (p + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= end) {
             auto st = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(p);
-            if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && p + 8 + sizeof(D3D12_SHADER_BYTECODE) <= end) {
+            if (!foundCs && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && p + 8 + sizeof(D3D12_SHADER_BYTECODE) <= end) {
                 const auto* bc = reinterpret_cast<const D3D12_SHADER_BYTECODE*>(p + 8);
                 recordBytecode(bc->pShaderBytecode, bc->BytecodeLength);
-                break;
+                foundCs = true;
+            } else if (!rootSig && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE && p + 8 + sizeof(ID3D12RootSignature*) <= end) {
+                rootSig = *reinterpret_cast<ID3D12RootSignature* const*>(p + 8);
             }
+            if (foundCs && rootSig) break;
             p += 8;
         }
     }
-    return g_origCreatePSO2(d, desc, r, pp);
+    HRESULT hr = g_simWin10 ? E_INVALIDARG : g_origCreatePSO2(d, desc, r, pp);
+    if (FAILED(hr) && desc && pp) {
+        HRESULT dhr = createDummyComputePSO(d, rootSig, r, pp);
+        if (SUCCEEDED(dhr)) return dhr;
+    }
+    return hr;
 }
 
-static bool runProcess(const std::string& exe, const std::string& args, const std::string& stdoutFile = "") {
+static bool runProcess(const std::string& exe, const std::string& args, const std::string& stdoutFile) {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -279,12 +374,15 @@ int main(int argc, char** argv) {
             forceRdna2 = true;
         } else if (strcmp(argv[i], "--turbo") == 0) {
             turboMode = true;
+        } else if (strcmp(argv[i], "--sim-win10") == 0) {
+            g_simWin10 = true;
         } else if (argv[i][0] != '-') {
             outBin = argv[i];
         }
     }
 
     std::string dxcPath = findDxc(exeDir, cliDxc);
+    g_dxcPathForDummy = dxcPath;
     printf("=== NoExcuse-SR: RDNA 4 FP8-Derived RDNA 2/3 INT8 Dual-Bucket Transpiler ===\n");
     printf("  Official DLL : %s\n", dllPath.c_str());
     printf("  Shaders Dir  : %s\n", shadersDir.string().c_str());
@@ -350,9 +448,11 @@ int main(int argc, char** argv) {
     void** devVt = *reinterpret_cast<void***>(dev);
     DWORD oldP = 0;
     VirtualProtect(devVt, 64 * sizeof(void*), PAGE_READWRITE, &oldP);
-    g_origCreateComputePSO = reinterpret_cast<decltype(g_origCreateComputePSO)>(devVt[11]);
-    g_origCreatePSO2       = reinterpret_cast<decltype(g_origCreatePSO2)>(devVt[47]);
+    g_origCreateComputePSO    = reinterpret_cast<decltype(g_origCreateComputePSO)>(devVt[11]);
+    g_origCheckFeatureSupport = reinterpret_cast<decltype(g_origCheckFeatureSupport)>(devVt[13]);
+    g_origCreatePSO2          = reinterpret_cast<decltype(g_origCreatePSO2)>(devVt[47]);
     InterlockedExchangePointer(&devVt[11], reinterpret_cast<void*>(hkCPO));
+    InterlockedExchangePointer(&devVt[13], reinterpret_cast<void*>(hkCheckFeatureSupport));
     InterlockedExchangePointer(&devVt[47], reinterpret_cast<void*>(hkPO2));
 
     auto mkTex = [&](UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource* {
@@ -483,8 +583,17 @@ int main(int argc, char** argv) {
     if (!captureBucket("Bucket B (1440p-4K B)",false, false, 1707, 960, 2560, 1440)) return 1;
     if (!captureBucket("Bucket B (UP 3x A)",   false, true,   854, 480, 2560, 1440)) return 1;
 
+    if (g_dummyPsoCount > 0) {
+        printf("  [WIN10-COMPAT] Substituted %zu offline dummy PSOs during capture (inbox D3D12 fallback)\n", g_dummyPsoCount);
+    }
+
     InterlockedExchangePointer(&devVt[11], reinterpret_cast<void*>(g_origCreateComputePSO));
+    InterlockedExchangePointer(&devVt[13], reinterpret_cast<void*>(g_origCheckFeatureSupport));
     InterlockedExchangePointer(&devVt[47], reinterpret_cast<void*>(g_origCreatePSO2));
+    if (g_emptyRootSig) {
+        g_emptyRootSig->Release();
+        g_emptyRootSig = nullptr;
+    }
     dev->Release();
     adp->Release();
     fac->Release();
