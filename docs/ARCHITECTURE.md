@@ -25,12 +25,13 @@ flowchart TB
   - **`FSR4+` (Default):** Full-resolution Hybrid FP16+INT8 with **0 CommandList hooks** (lock-free fast path).
   - **`FSR4-`:** Half-Width (`2×1`) full 12-pass U-Net + 5-tap prepass + 9.1 KB `3:1` INT8-LDS postpass + `AlphaGuard D`.
   - **`FSR4- Lite`:** Quarter (`2×2`) isotropic full 12-pass U-Net + 5-tap prepass + 9.1 KB `9:3:3:1` INT8-LDS postpass + `AlphaGuard D`.
-- **RDNA 4 Native FP8 Guard (`v2.2.2+`):** Queries the `ID3D12Device` adapter LUID via DXGI (`0x1002:0x7550–0x759F`). On RDNA 4, shader patching is bypassed completely so `fsr412_core.dll` runs native hardware FP8 WMMA while Monolithic FSR 3.1 → FSR 4.1.2 upgrade and pre-HUD RCAS remain active.
-- **Double-Wrap Guard (`v2.2.1+`):** PE64 validation (`inspectCoreDllCandidate` / `tryLoadValidatedCoreDll`) rejects packed `.rsrc`, wrapper markers, and wrapper exports before `LoadLibraryW`.
-- **Interoperability:**
-  - **NoExcuse-FG (`v1.5.7.7+`):** Exposes `NoExcuseSR_Menu*` data-driven C ABI v1 (`SR Mode` + `RCAS`) inside NoExcuse-FG's `[Home]` overlay (legacy `NoExcuseSR_*` exports remain compatible with `v1.5.7.2+`).
+- **RDNA 4 Native FP8 Guard:** Queries the `ID3D12Device` adapter LUID via DXGI (`0x1002:0x7550–0x759F`). On RDNA 4, shader patching is bypassed completely so `fsr412_core.dll` runs native hardware FP8 WMMA while Monolithic FSR 3.1 → FSR 4.1.2 upgrade and pre-HUD RCAS remain active.
+- **RDNA 2/3 APU & Windows 10 Compatibility Shims:** Includes a Navi 2 compatibility shim for `fsr412_core.dll` on integrated RDNA 2/3 APUs, plus an offline SM 6.6 capture shim in `fsr412_transpiler.cpp` for Windows 10 inbox D3D12 runtimes.
+- **Double-Wrap & Exact-Dir Installer Guards:** PE64 validation (`inspectCoreDllCandidate` / `tryLoadValidatedCoreDll`) rejects packed `.rsrc`, wrapper markers, and wrapper exports before `LoadLibraryW`, and `scripts/install_game.ps1` enforces `-ExactDir` and `_disabled*` / library-root boundaries.
+- **Interoperability & 12 Themes:**
+  - **NoExcuse-FG:** Exposes `NoExcuseSR_Menu*` data-driven C ABI v1 (`SR Mode` + `RCAS`) inside NoExcuse-FG's `[Home]` overlay.
   - **OptiScaler (`v10+`):** Exports `OptiPluginInit` (Plugin SDK v3) for a native `PLUGINS → NoExcuse-SR` tab, automatically suppressing the standalone overlay.
-  - **Standalone Overlay:** Post-DWM `UpdateLayeredWindow` `[Home]` menu (0.000 ms GPU, zero DXGI/D3D12 hooks).
+  - **Standalone Overlay:** Post-DWM `UpdateLayeredWindow` `[Home]` menu (0.000 ms GPU, zero DXGI/D3D12 hooks) with 12 Launcher-synced themes.
 
 ---
 
@@ -121,7 +122,7 @@ This builds `dist\amd_fidelityfx_upscaler_dx12.dll`, `dist\fsr412_transpiler.exe
 
 - `src/noexcuse_fp8_gen.h` — RDNA 4 FP8 Model A/B locator, calibrator, GPTQ Hessian + Q3 MSE quantizer, FP16 `dot2add` + `uint2` LDS `postpass`, `FSR4-` `10×18` direct `half2` 3:1 loader, and `FSR4+` / Half-Width `FSR4-` HLSL generators.
 - `src/fsr412_transpiler.cpp` — 3-tier, dual-model 528-shader unified transpiler (`--turbo`) with RDNA 4 auto-skip guard.
-- `src/proxy_dll.cpp`, `src/proxy_dll.def` & `src/version.rc` — Lock-free Modular + Monolithic proxy DLL (`FileVersion 4.1.2.4555`, `ProductVersion 2.2.2`) with RDNA 4 Native FP8 passthrough guard, PE64 double-wrap validation, atomic rollback protection, dynamic CL vtable-reset-safe `FSR4+`/`FSR4-`/`FSR4- Lite` switching, live pre-HUD RCAS sharpness override, OptiScaler Plugin SDK v3 (`OptiPluginInit`), and `NoExcuseSR_Menu*` ABI v1 exports.
+- `src/proxy_dll.cpp`, `src/proxy_dll.def` & `src/version.rc` — Lock-free Modular + Monolithic proxy DLL (`FileVersion 4.1.2.4555`) with RDNA 4 Native FP8 passthrough guard, Navi 2 APU shim, PE64 double-wrap validation, atomic rollback protection, dynamic CL vtable-reset-safe `FSR4+`/`FSR4-`/`FSR4- Lite` switching, live pre-HUD RCAS sharpness override, OptiScaler Plugin SDK v3 (`OptiPluginInit`), and `NoExcuseSR_Menu*` ABI v1 exports.
 - `src/sr_overlay.h` — Zero-hook post-DWM `UpdateLayeredWindow` standalone `[Home]` overlay.
 - `src/cache_format.h` — `F4R3` v2 backwards-compatible binary cache format (`FNV-1a64`, `FLAG_MODEL_A`, `FLAG_TURBO_ODD_VARIANT`, `FLAG_TURBO_HALF_X`, `FLAG_TURBO_HALF_Y`, `FLAG_LITE_VARIANT`).
 - `src/pack_single_dll.cpp` — Optional local personal single-DLL packer.
