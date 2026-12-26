@@ -2,7 +2,7 @@
 
 > **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · [NoExcuse-FG (Auto / 2×–6× Frame Gen)](https://github.com/versodv/noexcuse-fg) · **NoExcuse-SR (FSR4+ / FSR4−)** · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
-**Faster, Cleaner FSR 4 Super Resolution for AMD RDNA 3 & RDNA 2 — Plus Native FSR 4.1.2 Upgrade & Live RCAS on RDNA 4**
+**Faster, Cleaner FSR 4 Super Resolution for AMD RDNA 3 & RDNA 2**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-sr?label=Latest%20Release&color=ff429e)](https://github.com/versodv/noexcuse-sr/releases/latest)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
@@ -14,7 +14,8 @@
 
 **NoExcuse-SR** is a drop-in DirectX 12 FidelityFX upscaler mod that brings **3 live Super Resolution modes** (`FSR4+`, `FSR4-`, and `FSR4- Lite`) and live pre-HUD **RCAS Sharpness** control to AMD **RDNA 3 (RX 7000 & APUs)** and **RDNA 2 (RX 6000 & APUs)** GPUs on Windows 10 & 11 — with instant in-game switching and zero proprietary AMD files distributed.
 
-On **RDNA 4 (RX 9000)**, it automatically runs in **Native FP8 passthrough mode**, safely upgrading single-DLL FSR 3.1 games to **FSR 4.1.2** and adding live **RCAS** sharpening without touching native FP8 shaders.
+> [!WARNING]
+> **AMD RDNA 4 (`RX 9000`) Users — Not Recommended:** RX 9000 GPUs already have native hardware FSR 4 via AMD Adrenalin, and users have reported compatibility issues with NoExcuse-SR on RDNA 4. If you have an **RX 9060 / 9070 / 9070 XT**, we recommend **not installing NoExcuse-SR** and using only **[NoExcuse-FG](https://github.com/versodv/noexcuse-fg)** alongside the game's stock upscaler / Adrenalin FSR 4.
 
 > [!TIP]
 > **Always up to date:** See the latest changelog, fixes, and downloads on the **[Latest Release](https://github.com/versodv/noexcuse-sr/releases/latest)** page — or install & update all games in one click with **[NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher)**.
@@ -48,7 +49,7 @@ Switch between all three modes live on **RDNA 3 & RDNA 2** (measured on RX 7800 
 | **`FSR4-`** | Balanced performance boost with smooth frametimes and anti-shimmer | **−36.8% GPU time** (`1.58×`) | **−40.5% GPU time** (`1.68×`) |
 | **`FSR4- Lite`** | Maximum FPS gain with flat frametimes | **−48.6% GPU time** (`1.95×`) | **−52.6% GPU time** (`2.11×`) |
 
-*Note: `FSR4-` and `FSR4- Lite` trade some fine detail for higher performance. On **RDNA 4**, native hardware FP8 runs directly and only **RCAS** is shown.*
+*Note: `FSR4-` and `FSR4- Lite` trade some fine detail for higher performance.*
 
 ---
 
@@ -65,7 +66,7 @@ Switch between all three modes live on **RDNA 3 & RDNA 2** (measured on RX 7800 
 ## Supported Games & Hardware
 
 - **Games:** Any **DirectX 12** game with native **FSR 3.1+** (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_dx12.dll`, or `amd_fidelityfx_loader_dx12.dll`). Turn on **FSR** in the game's graphics settings to activate NoExcuse-SR. DLSS-only or legacy FSR 3.0 games work in DX12 via **OptiScaler v10+**.
-- **RDNA 4 (`RX 9000`):** Safe to install automatically — engages **Native FP8 passthrough** (no shader patching or build needed) while upgrading **FSR 3.1 → FSR 4.1.2** and enabling live **RCAS**.
+- **RDNA 4 (`RX 9000`):** **Not recommended.** RX 9000 GPUs already support native hardware FSR 4 via AMD Adrenalin, and community reports indicate issues with NoExcuse-SR on RDNA 4. Use **[NoExcuse-FG](https://github.com/versodv/noexcuse-fg)** only with the stock game upscaler.
 - **RDNA 3 (`RX 7000` / `780M` / `890M` APUs):** Full `FSR4+` / `FSR4-` / `FSR4- Lite` + live RCAS (verified on RX 7800 XT).
 - **RDNA 2 (`RX 6000` / `680M` APUs):** Full `FSR4+` / `FSR4-` / `FSR4- Lite` + live RCAS with Navi 2 APU compatibility shim (community RX 6000 benchmarks welcome).
 - **OS:** Windows 10 & Windows 11 (64-bit).

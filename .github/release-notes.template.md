@@ -1,7 +1,7 @@
 # NoExcuse-SR __TAG__ — Windows 10 Compatibility, RDNA 2/3 APU Fix & 12 Synced Themes
 
 > [!NOTE]
-> **Zero Recompile Upgrade:** On RDNA 2 & RDNA 3, existing `v2.2.0+` unified **528-shader** caches are reused immediately with no recompilation wait. On **RDNA 4 (`RX 9000`)**, Native FP8 passthrough runs automatically with no shader build needed.
+> **Zero Recompile Upgrade:** On RDNA 2 & RDNA 3, existing `v2.2.0+` unified **528-shader** caches are reused immediately with no recompilation wait. On **RDNA 4 (`RX 9000`)**, NoExcuse-SR is **not recommended** — use native AMD Adrenalin FSR 4 with **NoExcuse-FG** only.
 
 ## What's New in __TAG__
 
@@ -12,7 +12,6 @@
 
 ## Included Core Features
 - **3 Live Super Resolution Modes (RDNA 3 & 2):** Instant `[Home]` switching between **`FSR4+`**, **`FSR4-`**, and **`FSR4- Lite`** with live pre-HUD **RCAS Sharpness** and zero game restarts.
-- **RDNA 4 Native FP8 Passthrough:** Safely upgrades monolithic FSR 3.1 games to **FSR 4.1.2** and enables live RCAS on RX 9000 GPUs without patching FP8 shaders.
 - **Unified Menu & OptiScaler v10+ Plugin:** Integrates directly into NoExcuse-FG's `[Home]` overlay and OptiScaler's `PLUGINS → NoExcuse-SR` tab.
 
 ---
